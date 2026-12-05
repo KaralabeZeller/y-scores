@@ -412,10 +412,15 @@ colours and network timing require device testing.
 ## Portable stand
 
 Each P2.5 64x64 panel is 160x160 mm; three form a 480x160 mm display before the case.
-The intended enclosure has three detachable sections, the Pi and bonnet behind the
-centre section, removable side sections, and a separate power supply. Each side
+The enclosure has three detachable sections, the Pi and bonnet behind the
+leftmost section when viewed from the front, removable sections, and a separate power supply. Each side
 needs its own power and data connection. Feet/kickstands should support upright or
-slightly tilted desk placement. There are **no printable enclosure CAD/STL files yet**.
+slightly tilted desk placement. The [PETG assembly](hardware/petg-assembly/README.md)
+provides a first-fit Fusion/STEP assembly and individual STL exports for a Bambu
+Lab A1, with edge guards, a Pi/bonnet housing, two stands and a separate PSU cage.
+CAD interference and mesh checks pass; physical fit, cooling and stability remain
+untested. This exposed-front design requires sheltered, dry use and is not a
+weatherproof mains enclosure.
 
 See `THIRD_PARTY_NOTICES.md` for font and brand-asset provenance.
 
