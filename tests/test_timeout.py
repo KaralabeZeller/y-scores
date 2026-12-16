@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from live_state import timeout_seconds
 from live_scoreboard import Feed, Renderer
-import test_live_state
+from tests import test_live_state
 
 class TimeoutTests(unittest.TestCase):
     def setUp(self):
@@ -45,7 +45,7 @@ class TimeoutTests(unittest.TestCase):
         from live_state import project
         view=project(self.snapshot);view['timeout_seconds']=42
         for team in view['teams']:team['color']=(255,255,255)
-        renderer=Renderer(Path(__file__).parent/'fonts')
+        renderer=Renderer(Path(__file__).resolve().parents[1]/'fonts')
         with patch.object(renderer,'tile',wraps=renderer.tile) as tile:
             renderer.render(view)
             labels=[str(call.args[0]) for call in tile.call_args_list]

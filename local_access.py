@@ -5,12 +5,12 @@ import socket
 import struct
 
 
-def lan_addresses():
+def lan_interfaces():
     try:
         import fcntl
     except ImportError:
         return []
-    result=set()
+    result=[]
     try:
         interfaces=socket.if_nameindex()[:32]
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as probe:
@@ -23,11 +23,15 @@ def lan_addresses():
                     raw=fcntl.ioctl(probe.fileno(),0x8915,request)
                     address=ipaddress.IPv4Address(raw[20:24])
                     if not address.is_loopback and not address.is_unspecified and not address.is_multicast:
-                        result.add(str(address))
+                        result.append((name,str(address)))
                 except (OSError,ValueError,UnicodeError,struct.error):continue
     except OSError:
         pass
-    return sorted(result,key=ipaddress.IPv4Address)
+    return result
+
+
+def lan_addresses():
+    return sorted({ip for _,ip in lan_interfaces()},key=ipaddress.IPv4Address)
 
 
 def admin_access(bind,port):

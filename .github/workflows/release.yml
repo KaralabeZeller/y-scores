@@ -54,19 +54,20 @@ jobs:
       - name: Install build tools and verify source
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake pkg-config
+          sudo apt-get install -y build-essential cmake pkg-config ffmpeg
           python -m pip install -r requirements.txt -r requirements-release.txt
-          python -m unittest discover -p 'test_*.py'
-          node --check admin.js
-          for script in scripts/*.sh; do bash -n "$script"; done
-          git diff --check
+          bash scripts/verify-source.sh
       - name: Build ARM64 dependency wheels and immutable bundle
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/wheels" "$RUNNER_TEMP/release"
           python -m pip wheel --wheel-dir "$RUNNER_TEMP/wheels" -r requirements-pi.txt
-          git log -1 --format=%s > "$RUNNER_TEMP/release-notes.txt"
+          if [[ -s "docs/releases/$RELEASE_TAG.md" ]]; then
+            cp "docs/releases/$RELEASE_TAG.md" "$RUNNER_TEMP/release-notes.txt"
+          else
+            git log -1 --format=%s > "$RUNNER_TEMP/release-notes.txt"
+          fi
           python scripts/build_release.py --wheels "$RUNNER_TEMP/wheels" \
             --output "$RUNNER_TEMP/release" --tag "$RELEASE_TAG" \
             --commit "$(git rev-parse HEAD)" --epoch "$(git show -s --format=%ct HEAD)" \
@@ -78,6 +79,12 @@ jobs:
             --find-links "$RUNNER_TEMP/release/wheels" -r "$RUNNER_TEMP/release/requirements.lock"
           "$RUNNER_TEMP/offline-validation/bin/python" -m pip check
           "$RUNNER_TEMP/offline-validation/bin/python" -c 'import numpy, PIL, bdfparser'
+          # Import only from the extracted artifact, never the source checkout.
+          cd "$RUNNER_TEMP/release/app"
+          "$RUNNER_TEMP/offline-validation/bin/python" -B -c 'import device_admin, match_journal, network_diagnostics, prepared_roster, video_recorder'
+          for asset in admin.html admin.js assets/admin.css assets/admin-guide.js assets/wifi-qr.js assets/overlay/overlay.{html,js}; do
+            test -s "$asset"
+          done
       - name: Publish complete draft, then require immutable release
         shell: bash
         run: |

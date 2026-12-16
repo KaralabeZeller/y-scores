@@ -8,7 +8,7 @@ from live_scoreboard import Renderer
 
 class SetupScreenTests(unittest.TestCase):
     def setUp(self):
-        root=Path(__file__).parent
+        root=Path(__file__).resolve().parents[1]
         self.renderer=Renderer(root/'fonts')
         self.screens=Screens(self.renderer,root/'assets/logo-white.png')
         self.network=dict(state='RECOVERY_HOTSPOT',recoverySsid='Y-Scores-Setup-ABCD',recoveryPassword='ACDEF-GHJKM')

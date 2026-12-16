@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 from live_scoreboard import Feed
-import test_live_state
+from tests import test_live_state
 
 class FeedTests(unittest.TestCase):
     def setUp(self):

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Y-Scores · Recording library</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111315;color:#f1f3f5;font:15px/1.5 system-ui,sans-serif}
+header{border-bottom:1px solid #34383c;background:#181b1f}main,nav{max-width:1080px;padding:24px;margin:auto}
+nav,article,.line{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+b{color:#37a6fc}h1{font-size:clamp(24px,4vw,36px);letter-spacing:-.04em;margin:12px 0}
+p,small,footer{color:#b5bbc2}article{padding:20px;border-radius:12px;background:#181b1f;border:1px solid #34383c;margin-bottom:12px}
+a,#health{color:#aacbf0;background:#253e52;border-radius:8px;padding:8px 14px;text-decoration:none;font-weight:600}
+#health{background:#24292e;font-size:13px}#health[data-up=true]{color:#a7e5cd;background:#19342c}
+a:hover{background:#2b4c67}small{display:block;margin-top:5px;font-variant-numeric:tabular-nums}footer{margin-top:24px;font-size:13px}
+details{border:1px solid #34383c;border-radius:12px;padding:16px 20px;background:#181b1f}
+summary{cursor:pointer;font-weight:650}summary small{display:inline;margin-left:10px;font-weight:400}
+form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px;margin-top:18px}
+label,article div{min-width:0;overflow-wrap:anywhere}
+input,button{accent-color:#37a6fc;color:inherit;font:inherit}
+input:not([type=checkbox]){width:100%;background:#111315;padding:9px;border:1px solid #555e68;border-radius:7px;margin-top:6px}
+button{background:#a7d6ff;color:#102031;border:0;border-radius:8px;font-weight:650;padding:9px 16px;cursor:pointer}
+.wide{grid-column:1/-1}output{margin-left:10px}article div{flex:1 1 270px}article span{color:#a7e5cd}
+</style></head>
+<body><header><nav><strong><b>Y</b> / scores &nbsp; · &nbsp; Receiver</strong><span id="health">Connecting…</span></nav></header>
+<main><div class="line"><h1>Recordings</h1><p id="space"></p></div>
+<details><summary>Assembly &amp; output <small id="policy"></small></summary>
+<form id="settings">
+<label><input type="checkbox" id="early"> Append complete parts immediately
+<small>Download a TS snapshot while the recording grows. Turn off to create only the final MP4.</small></label>
+<label>Close after idle minutes<input id="idleMinutes" type="number" min="1" max="1440" step="1" required>
+<small>Time since the last complete, in-order part. Later uploads start a new file.</small></label>
+<label class="wide"><input type="checkbox" id="reconnect"> Join camera reconnects on the same court and match within the idle window</label>
+<label>Growing TS subfolder<input id="liveFolder" placeholder="Use base folder" maxlength="160"><small id="liveRoot"></small></label>
+<label>Finished MP4 subfolder<input id="finalFolder" placeholder="Use base folder" maxlength="160"><small id="finalRoot"></small></label>
+<small class="wide">Use forward slashes, e.g. Season 2026/Court 2. Change drives in the receiver .env file. The timeout applies to open recordings. Folder and preview choices apply to new files.</small>
+<div class="wide"><button id="save" disabled>Save settings</button><output id="message" role="status"></output></div>
+</form></details>
+<p id="summary"></p><section id="sessions"></section>
+<footer>Original parts stay in the inbox. Snapshot downloads stop at the most recent complete part. Check the Pi upload queue before archiving.</footer></main>
+<script>
+const el=id=>document.getElementById(id);
+function tag(name,value){const n=document.createElement(name);n.textContent=value;return n}
+let initialized=false;
+el('settings').onsubmit=async e=>{
+ e.preventDefault();
+ el('save').disabled=true;
+ const data={early:el('early').checked,reconnect:el('reconnect').checked,idleMinutes:Number(el('idleMinutes').value),
+             liveFolder:el('liveFolder').value.trim(),finalFolder:el('finalFolder').value.trim()};
+ try{
+  const res=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json','X-Receiver':'dashboard'},body:JSON.stringify(data)});
+  if(!res.ok)throw Error();
+  el('message').textContent='Saved';
+ }catch{el('message').textContent='Could not save. Check the folders and idle minutes.'}
+ finally{el('save').disabled=false}
+};
+async function refresh(){
+ try{
+  const response=await fetch('/api/status',{cache:'no-store',signal:AbortSignal.timeout(6000)});
+  if(!response.ok)throw Error();
+  const {sessions,free,updated,settings,roots}=await response.json();
+  if(!initialized){
+    for(const [key,value] of Object.entries(settings))el(key)[typeof value==='boolean'?'checked':'value']=value;
+    el('liveRoot').textContent='Base folder · '+roots.live;
+    el('finalRoot').textContent='Base folder · '+roots.final;
+    el('save').disabled=false;initialized=true;
+  }
+  el('policy').textContent=(settings.early?'Immediate TS':'MP4 only')+' · '+settings.idleMinutes+' min idle';
+  el('health').textContent=updated?'Receiver online':'Checking storage…';el('health').dataset.up=!!updated;
+  el('space').textContent=(free/2**30).toFixed(1)+' GiB free for MP4';
+  el('summary').textContent=sessions.length?sessions.filter(s=>s.state==='Ready').length+' ready · Last scan '+new Date(updated*1000).toLocaleTimeString():'Waiting for the first upload';
+  el('sessions').replaceChildren(...sessions.map(s=>{
+   const row=document.createElement('article'),title=document.createElement('div'),id=s.session;
+   const date=id.slice(0,16).replace(/(....)(..)(..)T(..)(..)(..)Z/,'$1-$2-$3T$4:$5:$6Z');
+   const info=[s.count+(s.count===1?' segment':' segments'),s.bytes?(s.bytes/2**20).toFixed(1)+' MiB':'',s.duration?s.duration+' s':'',s.audioRepaired?'Audio repaired':'',id.slice(-8)];
+   title.append(tag('strong',new Date(date).toLocaleString()),tag('small',info.filter(Boolean).join(' · ')));
+   if(s.location)title.append(tag('small',s.location.replace(/^\/growing\//,()=>roots.live+'/').replace(/^\/library\//,()=>roots.final+'/')));
+   row.append(title,tag('span',s.state+(s.remaining!=null?' · closes in '+Math.floor(s.remaining/60)+':'+String(s.remaining%60).padStart(2,'0'):'')));
+   if(s.file){
+    const link=tag('a',s.file.endsWith('.ts')?'Download TS snapshot':'Download MP4');link.href='/files/'+s.file;row.append(link);
+   }
+   return row;
+  }));
+ }catch{el('health').textContent='Receiver offline';el('health').dataset.up=false}
+ setTimeout(refresh,4000);
+}
+refresh();
+</script></body></html>

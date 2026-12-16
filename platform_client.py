@@ -2,6 +2,7 @@
 import copy
 from datetime import datetime, timezone
 import json
+import logging
 import re
 import random
 import threading
@@ -22,7 +23,7 @@ class CredentialRejected(ValueError):
 
 
 class Platform:
-    CAPABILITIES = ['PIN_PAIRING_V1', 'LOCAL_DISPLAY_V1', 'display-health-v1', 'remote-selection-v1', 'remote-schedule-v1']
+    CAPABILITIES = ['PIN_PAIRING_V1', 'LOCAL_DISPLAY_V1', 'display-health-v1', 'remote-selection-v1', 'remote-schedule-v1', 'offline-roster-v1', 'protocol-upload-v1']
     def __init__(self, identity, origin, stop=None, allow_http=False, version='development', opener=None, update_capable=False):
         endpoint = urlsplit(origin)
         if endpoint.scheme != 'https' and not (allow_http and endpoint.scheme == 'http'):
@@ -34,6 +35,8 @@ class Platform:
         self.version = version
         self.CAPABILITIES=list(type(self).CAPABILITIES)+(['remote-update-v1'] if update_capable else [])
         self.update_capability_provider=None
+        self.roster=None
+        self.journal=None
         self.stop = stop or threading.Event()
         self.opener = opener or build_opener(NoRedirect())
         self.lock = threading.RLock()
@@ -60,16 +63,20 @@ class Platform:
         try:
             with self.opener.open(request, timeout=8) as response:
                 if response.status == 204: return None
-                limit=262144 if path=='/schedule' else 65536
+                limit=262144 if path=='/schedule' or path.endswith('/roster') else 65536
                 raw = response.read(limit+1)
                 if len(raw) > limit: raise ValueError('Platform response too large')
                 return json.loads(raw)
         except HTTPError as error:
             code = error.code
             error.close()
+            if code in (403, 404) and self.roster and path.endswith('/roster'):
+                self.roster.deny_roster(path)
             if code == 401:
                 self.telemetry_session=None
-                if credential is None: self.revoked = True
+                if credential is None:
+                    self.revoked = True
+                    if self.roster: self.roster.clear()
                 raise CredentialRejected('Device credential rejected. Ask an administrator for a recovery code in All devices, then enter it here.') from None
             if code == 404 and path == '/recoveries':
                 raise ValueError('Recovery code is invalid or expired. Obtain a new admin code and confirm the Y-Sports server supports recovery.') from None
@@ -77,12 +84,15 @@ class Platform:
                 self.session_unsupported=True
                 return None
             if code == 409:
+                if path.endswith('/protocol'):
+                    raise ValueError('Upload conflict. Check the recording grant and the Y-Sports match revision.') from None
                 if path == '/heartbeat':
                     # Reopening this boot returns the same session and server counter.
                     # Keep our sequence unless the server actually changes session.
                     self.session_opened=False
                 if anonymous and path == '/registrations':
                     self.registration_blocked = True
+                    if self.roster: self.roster.clear()
                     raise ValueError('Device registration rejected; identity preserved. Contact an administrator for recovery') from None
                 raise ValueError('Device identity or pairing conflict; identity was preserved') from None
             if code == 429: raise ValueError('Too many pairing requests; wait before trying again') from None
@@ -119,6 +129,8 @@ class Platform:
             raise ValueError('Invalid platform device response')
         if status.get('lifecycle') not in ('REGISTERED', 'REVOKED'):
             raise ValueError('Unsupported device lifecycle')
+        if self.roster:
+            self.roster.observe(status)
         with self.lock:
             previous=self.status
             self.status = {k: copy.deepcopy(status.get(k)) for k in
@@ -206,6 +218,7 @@ class Platform:
     def disable(self):
         # Do not wait for an in-flight heartbeat before stopping display access.
         self.identity.update(platformEnabled=False)
+        if self.roster: self.roster.clear()
         with self.operation:
             # Local disconnection takes effect even when the cloud is unreachable.
             try:
@@ -232,11 +245,20 @@ class Platform:
                 self.report_sequence+=1
                 body.update(telemetrySession=self.telemetry_session,reportSequence=self.report_sequence,telemetry=telemetry)
             self.accept(self.request('POST', '/heartbeat',body))
+            if self.roster:
+                try:
+                    self.roster.refresh(self.request)
+                except CredentialRejected:
+                    raise
+                except (ValueError, KeyError, TypeError, OSError):
+                    logging.getLogger(__name__).warning('Roster download unavailable; retrying on the next heartbeat')
             if not self.status.get('owner'):
                 claim = self.request('GET', '/claim')
                 if claim.get('state') != 'ACTIVE':
                     with self.lock: self.claim = None
     def run(self):
+        if self.journal:
+            threading.Thread(target=self.upload_worker, daemon=True).start()
         stream=threading.Thread(target=self.run_control_stream,daemon=True)
         stream.start()
         while not self.stop.is_set():
@@ -245,6 +267,44 @@ class Platform:
                 # No response bodies, headers, credentials or PINs in logs/status.
                 with self.lock: self.error = str(error) if isinstance(error, ValueError) else 'Platform unavailable; retrying'
             self.stop.wait(15)
+
+    def upload_once(self, previous=None):
+        if not self.selection_available():
+            return previous
+        with self.lock:
+            epoch = self.status['revision']
+        pending = self.journal.pending(self.roster.device_scope(), epoch)
+        if not pending:
+            return None
+        index = next((i+1 for i,row in enumerate(pending) if row[0]==previous),0) % len(pending)
+        game, match, grant, ack = pending[index]
+        events = self.journal.events(game,ack)['events'][:16]
+        # A conflicting cloud result must not roll back earlier scoring history.
+        final_index = next((i for i,event in enumerate(events) if event['action']=='finish'),None)
+        if final_index:
+            events = events[:final_index]
+        for event in events:
+            event['recordedAt'] = event['recordedAt'].replace(' ','T')+'Z'
+        try:
+            result = self.request('POST','/matches/'+match+'/protocol',
+                                  dict(grantId=grant,localGameId=game,events=events))
+            last = events[-1]['sequence']
+            if (not isinstance(result,dict) or result.get('matchId')!=match or result.get('localGameId')!=game
+                    or type(result.get('acknowledged')) is not int or result['acknowledged']<last):
+                raise ValueError('Invalid upload acknowledgement')
+            self.journal.upload_result(game,last)
+        except (ValueError,OSError) as error:
+            self.journal.upload_result(game,ack,str(error) if isinstance(error,ValueError) else 'Connection unavailable')
+        return game
+
+    def upload_worker(self):
+        previous = None
+        while not self.stop.is_set():
+            try:
+                previous = self.upload_once(previous)
+            except Exception:
+                logging.getLogger(__name__).exception('Local protocol upload could not advance')
+            self.stop.wait(3)
 
     def read_control_stream(self):
         """Invalidations carry no authority; always re-fetch authenticated status."""

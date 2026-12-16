@@ -3,6 +3,19 @@
 A portable Y-Sports scoreboard: three P2.5 64x64 RGB panels, a Raspberry Pi 5,
 with Y-Sports management assignments and a local web page for setup and backup control.
 
+[Video streaming, companion setup and upload guide](docs/video-streaming-and-upload.md)
+
+## Source layout
+
+| Location | Purpose |
+| --- | --- |
+| Root Python modules, `admin.html` and `admin.js` | Pi application and admin entry points |
+| `assets/`, `fonts/` | Offline admin styles, help, Wi-Fi QR, OBS overlay and display assets |
+| `tests/` | Pi application, installer and release tests |
+| [receiver/](receiver/README.md) | Companion service, dashboard, Docker configuration and independent tests |
+| `scripts/` | Installation, system services, rollback and release tooling |
+| [Release checklist](docs/releasing.md) | Validation, packaging boundaries and upgrade order |
+
 ## Supported device
 
 - Raspberry Pi **5**, current **64-bit Raspberry Pi OS (Python 3.13+)**.
@@ -18,6 +31,83 @@ Pi 3/4 and other geometries require a different driver/configuration;
 they are not supported by this installer. It does not install kernels or alter boot overlays.
 If `/dev/pio0` is missing, update the supported Raspberry Pi OS/kernel and reboot first.
 The reference device uses kernel `6.18.34+rpt-rpi-2712`, Python 3.13 and Piomatter 1.0.0.
+
+## Field deployment with two radios
+
+From a trusted checkout including the reviewed public `update-trust/root.json`,
+run `sudo bash scripts/install-field.sh HU --system-storage` once over SSH.
+Replace HU with the operating country's two-letter code. The installer preserves
+existing country settings and appends the country only if absent. Omit
+`--system-storage` for a dedicated disk already mounted at `/mnt/y-scores-video`.
+This provisions the scoreboard, network helper, verified updater and video service.
+Pairing and a signed catalog are still required for platform updates. On system
+storage recordings live in `/var/lib/y-scores-video/recordings` and capture pauses
+below 10 GiB free. Verified files remain local. Archive them before changing disks.
+Switch storage only while recording is off and the queue is empty, by rerunning
+`scripts/install-video.sh` with the desired option. An absent external drive
+never silently redirects recordings onto the OS disk.
+
+1. Unlock Network and save the hotspot details and admin PIN privately.
+   **Choose automatically at startup** checks for a USB Wi-Fi adapter at helper startup
+   and when selected. With one installed it chooses **Hotspot only**,
+   even if the adapter is disconnected. Configure USB Wi-Fi or attach Ethernet
+   for uploads. Without one it chooses **Join a network + run a hotspot**. Hot-plugging does
+   not switch modes during recording. Select a different mode then return to
+   the hardware default to recheck, or restart the helper between recordings.
+2. Select any mode manually to keep it across reboots and hardware changes.
+   **Home network (no hotspot)** uses built-in Wi-Fi with automatic recovery. Use it to change the
+   saved home network. **Join a network + run a hotspot** (experimental) joins saved Wi-Fi and
+   opens a second interface, `ysap0`, on that same channel. Join and confirm
+   Wi-Fi first if needed. Avoid a home subnet overlapping 192.168.4.0/24.
+   Router channel changes can interrupt camera streams. Loss of home Wi-Fi
+   closes the virtual hotspot and resumes automatic recovery until reconnection.
+   If simultaneous operation fails, automatic recovery remains available.
+   Reselect the mode or restart the helper to retry.
+   **Hotspot only** disconnects the onboard radio from venue Wi-Fi.
+   Join the displayed setup SSID and use `http://192.168.4.1:8080/` (default port).
+   This mode persists across boots, permits local admin and RTMP on TCP 1935,
+   and blocks forwarding by default. It uses the setup password. Use only trusted clients.
+   Selecting **Home network (no hotspot)** restores NetworkManager autoconnect on the built-in
+   radio. The recovery profile is excluded from automatic selection. Recovery
+   opens after 90 seconds without any Ethernet or Wi-Fi link, including USB.
+   Camera mode has no 15-minute inactivity timeout. For home Wi-Fi recording,
+   change the RTMP push URL in Video and the camera server address to use
+   the Pi's home IP. Switch both back to 192.168.4.1 for hotspot recording.
+3. Use **Built-in Wi-Fi** and **USB Wi-Fi** in Network to switch between
+   independent connection forms. Use **Change network** to edit a connection.
+   The Pi uses the same hotspot name and password for camera and temporary
+   setup access. Find both under **Pi hotspot**. Switching panels leaves the routes and active
+   connections unchanged. The built-in panel owns the camera hotspot settings.
+   **Share internet with hotspot clients** is off by default. The
+   setting persists across restarts and applies to both camera modes. It never
+   enables forwarding on the recovery hotspot. NetworkManager provides DNS
+   and IPv4 NAT. The helper allows forwarding through Ethernet or Wi-Fi
+   default routes and blocks private IPv4 destinations. Available uplinks
+   indicate local routes, not verified internet connectivity. Allow up to
+   one helper polling cycle for route changes. Internet use competes with
+   recording uploads for bandwidth.
+4. Network shows radio link rates and five-ping samples to the gateway or a
+   hotspot client, preferring the active publisher. Missing replies can mean
+   filtered ICMP. The optional speed test sends 2 MB of synthetic data and
+   downloads 4 MB from Cloudflare via the selected IPv4 uplink. It does not
+   change system routing. Ethernet and USB uploads use normal OS routes.
+5. Save the device name, then finish local setup or pair. In Video → Camera input
+   select RTMP push. Choose the Pi address on the camera's network. For a new
+   address, select **Use this URL** and save. The saved address stays visible
+   while previewing another one. For a single URL field use the full RTMP URL,
+   e.g. `rtmp://192.168.4.1:1935/live/court2` on the hotspot. For separate
+   fields in XbotGo or OBS use
+   `rtmp://192.168.4.1:1935/live` and key `court2`. Stop capture with Off.
+6. For **Windows shared folder (SMB)** enter the PC address, dedicated account,
+   password and `Recordings/court-2` relative to the share. Pre-create the folder
+   and grant list, write and read access. Test connection and upload before
+   saving. Upload testing leaves a unique small text file for inspection. Keep
+   credentials private; rclone password obscuring is reversible. Use trusted Wi-Fi.
+   Saving redirects the entire pending queue. No PC share is created by the Pi.
+
+Before rollback turn off camera hotspot mode and confirm the normal admin
+address works. Stop capture, verify outstanding uploads and follow the recorder
+rollback below. A scoreboard rollback alone does not revert fixed helpers.
 
 ## Install a new device
 
@@ -77,14 +167,23 @@ the configured port must be free on the Pi, regardless of ports used on the clie
 
 ## Display control
 
-The local admin has separate **Display**, **Manual controls**, **Network**,
+The local admin has separate **Display**, **Manual controls**, **Video**, **Network**,
 **Device**, **Y-Sports account** and **Software** pages. Choose System, Light or
 Dark appearance in the header; appearance and language are saved in this browser
 and do not modify display brightness or device configuration. First-time setup
 guides the operator through Network → Device → optional account pairing, then
 opens Display. Saving a name is required before the account step or completion.
 If a new Wi-Fi connection needs confirmation, the Network page opens automatically.
-Recovery hotspot access details are collapsed until the operator opens them.
+The **Admin guide** shows page-specific help in English or Spanish. On narrow
+screens expand it above the page. Video guidance follows the current input,
+recording mode and destination. The [companion setup guide](docs/video-streaming-and-upload.md)
+includes exact commands and host paths.
+
+In **Network → Built-in Wi-Fi → Pi hotspot**, open **Show Wi-Fi QR and access
+details**. The browser generates the QR locally from the authenticated setup
+response, even without internet. Camera and temporary setup modes use the same
+SSID and password. Scanning joins Wi-Fi only. Open the displayed address and
+enter the separate admin PIN. Keep the QR private and close it when done.
 
 Assign a match, follow a court or show a scoped schedule from Y-Sports management.
 The local admin shows that assignment read-only; it has no platform match/court
@@ -94,7 +193,7 @@ assignments and content through its authenticated outbound connection.
 
 Local backup modes are **Manual**, **Logo** and **Blank**. Selecting and saving one
 takes local control. Reconnection never interrupts this choice; explicitly choose
-**Return to platform control** when ready. Returning pauses the local manual clock.
+**Display → Return control to Y-Sports** when ready. Returning pauses the local manual clock.
 Saving brightness, team orientation or timezone alone does not take control, replace an assignment
 or pause manual play. A new device defaults to the logo.
 
@@ -106,6 +205,21 @@ are unchanged. Manual/Logo/Blank takeover persists across restart.
 Unpaired, revoked, disabled or disconnected devices cannot display platform data.
 Platform authorization expires after at most 35 seconds without successful status.
 Manual backup remains independent, including on the recovery hotspot.
+
+For a local friendly game, select **Manual** in Display and save. In **Manual
+controls**, enable **Friendly game controls** on the scoring tablet. Each team
+has goal controls and a **+ 2 min** button for a team suspension without a
+shirt number. Use the minus goal button or remove the individual suspension to
+correct an entry. Suspensions advance with playing time. Switching desks on
+the tablet keeps the same game and clock.
+
+To stream a manual game, open **Show OBS browser source URL** from the unlocked
+manual desk and paste the complete URL into an OBS Browser Source on the same
+LAN. Open the desk using the Pi address reachable from the OBS computer.
+The link grants read-only access to the local score, period, clock and penalty
+timers. The overlay clears when manual mode ends or its connection drops.
+Keep the link private. The key is stored under the device state directory and
+survives service restarts. These manual games are local only.
 
 ### Full display test
 
@@ -155,16 +269,82 @@ timeout counts. **Reset match** clears match state while keeping its setup.
 Both reset actions open a confirmation dialog with Cancel as the initial focus.
 Pause and end any timeout before changing periods, setup or resetting.
 
-State is private and persistent in `/var/lib/y-scores/manual-match.json`.
-Concurrent controllers must use the current revision, so a retried goal cannot
-be applied twice. Leaving Manual pauses its clock and ends an active countdown.
-A service restart/reboot pauses play at the last checkpoint, at most five
-seconds earlier; it preserves scores, timeout use and remaining penalties and
-clears an active timeout countdown. Review the clock before resuming after an
-outage. Normal updates retain this state. Before rolling back to a release
-without Manual support, apply Logo first; the older release will retain the
-manual-match file but cannot operate it. Rolling back also restores that
-release's older platform-access behavior.
+Local games are stored in `/var/lib/y-scores/manual-match.sqlite3`. Both desks
+use the same active game. Each scoring action commits the updated match and an
+ordered event with a stable ID in one SQLite transaction before the Pi confirms
+the action. **Reset match** archives the game and opens a new game with the
+same settings. In **Manual controls**, open **Local match history** to see
+active and archived scores. **Event record** opens the authenticated JSON
+history, including the state after each action. Each page contains up to 50
+events. Append `?after=<nextAfter>` to the game URL to read the next page.
+
+The running clock checkpoints roughly every five seconds during normal display
+operation. After a restart the clock is paused at its last saved position.
+Active timeout countdowns are cleared, and scores, timeout use, and suspension
+time are retained. The next control action requires the current match revision.
+
+On first use the Pi imports any existing `manual-match.json` as the starting
+snapshot. Earlier individual events cannot be reconstructed. After each commit
+the service refreshes that JSON file for rollback to a version with Manual
+support. A mirror-write error in the service log means the legacy file may
+lag the database. On returning from an older release, a newer JSON revision
+is imported as a separate game and the previous history is retained. Before
+rolling back to a release without Manual support, apply Logo first.
+
+For a consistent backup while scoring continues, use SQLite's backup command
+on a Pi with the SQLite CLI installed, for example
+`sudo sqlite3 /var/lib/y-scores/manual-match.sqlite3 ".backup '/mnt/backup/manual-match.sqlite3'"`
+with your backup drive mounted at `/mnt/backup`. Store the copy privately.
+The journal and JSON mirror on the Pi share a failure domain. An off-device
+copy is needed to recover from loss of the Pi's storage. The local journal and prepared roster are stored separately.
+
+### Prepare a fixed match roster
+
+Install the updated Y-Sports backend and management app, then update the Pi.
+In management assign **This match** and select **Save this match roster on the
+device for offline use**. With the Pi online, even during local scoring,
+the next heartbeat downloads its teams, player IDs, display names and shirt
+numbers. Confirm both teams in **Manual controls > Prepared match roster**
+before disconnecting from the venue network. The local admin PIN is required.
+
+The Pi retains one roster in `/var/lib/y-scores/prepared-roster.json` across
+outages and reboots. While the opt-in assignment is in place, heartbeats refresh
+the saved participants when they change. The Pi removes the copy when it learns
+the assignment or owner has changed, or when the operator disables the platform
+connection. An offline device receives remote changes when it reconnects.
+Older releases ignore the roster file during rollback.
+
+### Upload a local match to Y-Sports
+
+1. Install the backend with Flyway migration V69 and the matching management
+   app, then update the Pi. On a fixed match assignment, enable both offline
+   roster preparation and **Allow this Pi to upload the match protocol and
+   final score**. Prepare it while the Y-Sports match operations stream is at
+   revision zero. Use the Pi desk for scoring throughout this match.
+2. On the Pi, open **Manual controls**, check both rosters and choose
+   **Start match protocol**. Confirm local display control. This archives
+   the previous local game, starts at 0-0 with the clock paused,
+   pins the teams and roster, and keeps the configured local timing settings.
+   The Pi can start with the downloaded permission while offline.
+3. Score locally. Select a player on the team's panel to credit a goal or
+   penalty. While connected, the Pi sends ordered batches from SQLite.
+   In Y-Sports, the match's **Devices** tab shows the uploaded event history
+   with the score and clock at each event. On the Pi, open **Local match
+   history** to see how many events Y-Sports has acknowledged. If a response
+   is lost, the Pi resends the same IDs. The server verifies duplicate contents
+   and commits each batch atomically.
+4. Pause the clock, end any timeout, check the score and select **Finish and
+   upload final score**. The official result updates when Y-Sports receives
+   the finish event. Competing cloud protocol changes cause a conflict that
+   leaves the Pi recording available for review. During play the uploaded
+   event history and the local OBS source show the Pi score.
+
+Upload progress survives Pi restarts. A finished game can drain its queue
+after the device moves to another fixture under the same ownership. Removing
+upload permission on the same match stops further uploads. Ordinary manual
+games and roster-only assignments stay local. Keep the SQLite database when
+rolling back; older Pi versions do not process pending uploads. Finish any
+active assigned recording and check its acknowledgements before rollback.
 
 In **Display**, **Swap teams on the physical scoreboard** is enabled by default
 for a board facing opposite the official. Disable it and choose **Save display
@@ -262,7 +442,8 @@ its official release metadata is retained. Restore the prior code with
 | `/opt/y-scores/previous` | Previous successful release |
 | `/var/lib/y-scores/device-config.json` | Saved backup mode, intensity/timezone and preserved legacy selection |
 | `/var/lib/y-scores/admin-pin.txt` | Device PIN; readable only by the service user/root |
-| `/var/lib/y-scores/manual-match.json` | Private local handball setup, scores and clock checkpoints |
+| `/var/lib/y-scores/manual-match.json` | Legacy-compatible copy of the active manual game |
+| `/var/lib/y-scores/manual-match.sqlite3` | Active and archived local games, committed scoring events and clock checkpoints |
 | `/etc/y-scores.env` | Port, bind address, API URL, panel order/rotation/pinout |
 
 The default port mapping preserves the prototype: port 1 = right rotated 180 degrees,
@@ -302,6 +483,105 @@ session and only sends an applied acknowledgement consistent with its current
 display report. It still falls back to the logo when platform access is lost.
 Use the normal installer and rollback procedure; preserve device identity, PIN,
 settings and `/etc/y-scores.env`. Do not unpair or delete state for this symptom.
+
+## Optional court video recorder (Pi 5, dedicated drive installation)
+
+The separate `y-scores-video.service` copies one encoded camera stream with FFmpeg.
+Use H.264 with AAC or no audio, and a keyframe every 1–2 seconds. It keeps the
+original picture without burning in the overlay. Scoring works independently.
+Video is off by default. Allow about 3.6 GB/hour at 8 Mbit/s.
+
+1. Install or update the scoreboard with `sudo bash scripts/install.sh` from
+   this checkout first, including its systemd unit. Existing devices keep
+   their settings, PIN and `/etc/y-scores.env`. Use a separate ext4 SSD
+   mounted at `/mnt/y-scores-video`. Configure a persistent mount using the
+   SSD's UUID in `/etc/fstab` with `nofail` so scoring can boot without it.
+   Check `findmnt --mountpoint /mnt/y-scores-video` before proceeding.
+2. Run `sudo bash scripts/install-video.sh` to install FFmpeg, rclone and
+   the separate worker. No video environment file is required. Unlock the
+   local admin and open **Video**. Use an isolated, trusted network for
+   setup. The local admin uses HTTP, including for credential submission.
+3. Under **Camera input**, enter the court ID and the stream URL.
+   For RTSP or RTMP pull, use the camera address, for example
+   `rtsp://192.168.10.20:554/stream1`. For RTMP push, enter the Pi's
+   dedicated LAN listener URL, for example `rtmp://192.168.10.5:1935/live/court`.
+   Set OBS server to `rtmp://192.168.10.5:1935/live` and key to `court`.
+   Start recording before publishing and enable publisher reconnect.
+   The listener has no authentication. Restrict TCP 1935 to the camera.
+   URLs are visible in local FFmpeg process arguments. Use a dedicated
+   read-only camera account. Leave a saved URL blank to keep it.
+4. Under **Footage delivery**, select **Local storage only** to keep files
+   queued, or **Google Cloud Storage** to select a service account JSON
+   key and enter an existing bucket and prefix such as `my-bucket/court-1`.
+   Allow listing, writing and reading for verification. A saved key is
+   retained when switching modes. For an existing **rclone** connection,
+   enter a destination such as `archive:folder/court-1`. Custom remotes
+   require one-time provisioning in `/var/lib/y-scores-video/rclone.conf`
+   as `yscores`. Enable host-key checking for SFTP.
+   Set the speed limit, then choose **Save video settings**. Changing the
+   camera or court restarts capture. A transfer already underway finishes
+   at its previous destination. **All queued footage** follows the new
+   destination. The remote server handles scoreboard graphics, intros
+   and commercials using the raw footage and separate match protocol.
+5. Choose a recording mode and apply it. The dashboard refreshes every
+   three seconds. Check session time and size, storage space, court and match,
+   queued and verified segments, current transfer, speed, ETA when available,
+   verification and retries. Verified counts cover files still on this SSD
+   across destinations. A successful save does not test cloud access.
+   **Continuous** captures until switched off, including after reboots.
+   **Automatic** follows an effective platform match assignment, a prepared
+   local game, or a friendly game once its clock starts. Pauses and halftime
+   keep recording. Finish the assigned game, reset the friendly game, or leave
+   the match display to end capture after a 30-second tail. A platform
+   assignment alone may disappear during an outage. Use Continuous for
+   uninterrupted court coverage or a local game for offline control.
+   **Off** stops capture immediately and leaves uploads running.
+
+### Docker receiver on a local PC
+
+The [Docker receiver](receiver/README.md) accepts SFTP uploads from rclone.
+Its dashboard controls preview assembly, reconnect handling, the idle cutoff
+(default five minutes) and output subfolders. See the [complete setup guide](docs/video-streaming-and-upload.md)
+for camera settings, storage paths, diagrams, testing and migration. The Pi
+can keep recording while the receiving computer is offline.
+
+### Transfer, recovery and rollback
+
+The SSD's `recordings/` directory holds approximately one-minute MPEG-TS
+segments cut at keyframes. Each `.ready` directory contains `video.ts` and
+`metadata.json` with session, sequence, media interval, court and observed
+game identifiers. Times are Unix seconds from the Pi. First data and file
+write times are approximate. Check camera delay and Pi clock before aligning
+the match journal. A reconnect starts a new session. Interruptions can leave
+gaps. Recovered partial files have `interrupted=true` and need review.
+
+The worker retries failed segments after 30 seconds and rescans the queue
+on restart. Each remote directory uses the segment name without the suffix.
+Immutable copy followed by a full read-back check marks the local directory
+`.verified`. This consumes download bandwidth as well as upload bandwidth.
+`VIDEO_BWLIMIT=1M` limits rclone to 1 MiB/s. Allow for both passes or
+expect a backlog. A failed transfer can restart from the segment boundary.
+Nothing automatically deletes footage. Move or remove only verified segments
+after checking the archive. Capture pauses below 2 GiB free. If the SSD
+was missing at boot, mount it and restart the video service.
+
+Before a tournament, check `systemctl status y-scores-video`, record through
+a WAN outage, restore connectivity, play the remote copy and check panel
+refresh, clock and scoring during transfers. For a desktop loopback test
+with FFmpeg, ffprobe and rclone on PATH, run
+`Y_SCORES_VIDEO_TEST=1 python -m unittest test_video_recorder`.
+
+The worker is installed separately from application releases. Rerun
+`scripts/install-video.sh` with sudo from the desired checkout to upgrade or
+restore it between matches. When migrating, preserve the SSD, optional
+`/etc/y-scores-video.env`, rclone configuration, and both `video-mode.json`
+and `video-settings.json` in `/var/lib/y-scores/` privately. The latter
+contains credentials in plaintext. Existing environment values supply defaults
+until overridden in the UI. Older workers require the environment file and
+ignore the UI settings. Check the old destination before restarting uploads.
+Before rolling back to a release without video controls, switch video off
+and run `sudo systemctl disable --now y-scores-video`, then use the normal
+scoreboard rollback. Disabling the service retains the queue and credentials.
 
 ## Daisy-chain wiring
 
@@ -399,7 +679,7 @@ the old service if it was running.
 ```sh
 python -m venv .venv
 # Activate .venv using your shell's activation command.
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.txt -r requirements-release.txt
 python -m unittest discover -p 'test_*.py'
 python device_admin.py --no-hardware --bind 127.0.0.1
 ```
@@ -455,7 +735,7 @@ with `Y_SCORES_ALLOW_HTTP_PLATFORM=1`. Configure the trusted API base in
 Ethernet and Wi-Fi provisioned using Raspberry Pi Imager work without the helper.
 The narrow root helper is opt-in and has not yet been validated on a physical Pi.
 Before enabling it, confirm NetworkManager manages `wlan0`, `nmcli`, `busctl`,
-`iw` and `nft` are installed, the radio supports WPA AP mode, and checkpoint
+`iw`, `ip` (iproute2) and `nft` are installed, the radio supports WPA AP mode, and checkpoint
 create/rollback work on your supported Pi OS. Set `Y_SCORES_WIFI_COUNTRY` to the
 actual two-letter country in the root-owned `/etc/y-scores.env`. The installer and
 helper verify that the regulatory setting was accepted before opening an AP.
@@ -463,6 +743,14 @@ helper verify that the regulatory setting was accepted before opening an AP.
 ```sh
 sudo bash scripts/install.sh --enable-network-helper
 ```
+
+Install the helper and UI together. Existing explicit Keep hotspot on/off
+settings migrate to **Hotspot only** and **Home network (no hotspot)** respectively.
+Devices without a saved selection use the hardware default. Before rolling
+back to an older helper, select **Home network (no hotspot)** and verify that `ysap0`
+has closed. Keep the network state, PINs and `/etc/y-scores.env` intact.
+On a Pi 5, verify that both interfaces use the same channel with `iw dev`,
+then test RTMP ingestion while uploading over home Wi-Fi before field use.
 
 After 90 seconds without an Ethernet/Wi-Fi link, it opens a unique password-
 protected `Y-Scores-Setup-XXXX` network at `http://192.168.4.1:8080/` (or the

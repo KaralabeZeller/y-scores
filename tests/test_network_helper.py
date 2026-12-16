@@ -11,6 +11,8 @@ class RecoveryTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.now=0
         self.backend=Mock(admin_port=8080)
+        self.backend.usb_radio.return_value=None
+        self.backend.station_channel.return_value=None
         self.backend.text=NetworkManager.text
         self.backend.connected.return_value=False; self.backend.hotspot_active.return_value=False
         self.backend.isolation_active.return_value=False
@@ -41,6 +43,132 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(restarted.status()['recoveryPassword'],saved['password'])
         self.backend.profile.assert_not_called()
         self.backend.activate.assert_called_once_with('existing-profile')
+    def test_default_usb_presence_and_explicit_override(self):
+        self.assertEqual(self.recovery.status()['mode'], 'hardware')
+        self.assertEqual(self.recovery.target, 'shared')
+        self.backend.usb_radio.return_value = Mock()
+        restarted = Recovery(self.backend, self.path)
+        self.assertEqual(restarted.target, 'dedicated')
+        restarted.tick()
+        self.assertEqual(restarted.state, 'CAMERA_HOTSPOT')
+        restarted.set_mode('shared')
+        self.assertEqual(Recovery(self.backend, self.path).target, 'shared')
+        restarted.set_mode('auto')
+        self.assertEqual(Recovery(self.backend, self.path).target, 'auto')
+        restarted.set_mode('hardware')
+        self.assertEqual(restarted.target, 'dedicated')
+        self.backend.usb_radio.return_value = None
+        self.assertEqual(Recovery(self.backend, self.path).target, 'shared')
+
+    def test_shared_channel_change_and_loss(self):
+        radio = self.backend.shared_radio.return_value
+        radio.profile.return_value = 'ap'
+        self.backend.station_channel.return_value = ('a', 36)
+        self.recovery.tick()
+        self.assertEqual(self.recovery.state, 'SHARED_HOTSPOT')
+        self.backend.deactivate.assert_not_called()
+        radio.isolation.assert_called_with(True)
+        radio.activate.assert_called_once_with('ap')
+        self.recovery.tick()
+        radio.activate.assert_called_once()
+        self.backend.station_channel.return_value = ('bg', 6)
+        self.recovery.tick()
+        self.assertEqual(self.recovery.status()['channel'], 6)
+        self.assertEqual(radio.activate.call_count, 2)
+        radio.profile.assert_called_once()
+        self.backend.station_channel.return_value = None
+        self.now = 5
+        self.recovery.tick()
+        self.assertEqual(self.recovery.mode, 'auto')
+        radio.isolation.assert_called_with(False)
+        self.now = 96
+        self.recovery.tick()
+        self.assertEqual(self.recovery.state, 'RECOVERY_HOTSPOT')
+
+    def test_shared_survives_station_dhcp_renewal(self):
+        self.recovery.set_mode('shared')
+        self.assertTrue(self.recovery.wake.is_set())
+        self.backend.shared_radio.return_value.profile.return_value = 'ap'
+        self.backend.station_channel.side_effect = [('a',48),None,None,('a',48)]
+        self.recovery.tick()
+        self.now = 5
+        self.recovery.tick()
+        self.assertEqual(self.recovery.state, 'CHECKING')
+        self.now = 10
+        self.recovery.tick()
+        self.assertEqual(self.recovery.state, 'SHARED_HOTSPOT')
+        self.backend.create_shared.assert_called_once()
+        self.backend.remove_shared.assert_not_called()
+
+    def test_shared_releases_ap_when_station_cannot_reconnect(self):
+        self.backend.shared_radio.return_value.profile.return_value = 'ap'
+        self.backend.station_channel.side_effect = [('a',48),None,None]
+        self.recovery.tick()
+        self.now = 26
+        self.recovery.tick()
+        self.backend.remove_shared.assert_called_once()
+        self.assertEqual(self.recovery.notice, 'sharedFailed')
+
+    def test_shared_failure_preserves_station_and_preference(self):
+        self.backend.connected.return_value = True
+        self.backend.station_channel.return_value = ('bg', 6)
+        radio = self.backend.shared_radio.return_value
+        radio.profile.return_value = 'ap'
+        radio.activate.side_effect = ValueError('unsupported')
+        self.recovery.tick()
+        self.recovery.tick()
+        self.backend.remove_shared.assert_called_once()
+        self.backend.deactivate.assert_not_called()
+        self.assertEqual(self.recovery.status()['notice'], 'sharedFailed')
+        self.assertEqual(self.recovery.state, 'CONNECTED')
+        self.assertEqual(self.recovery.preference, 'hardware')
+
+    def test_station_channel_and_overlap(self):
+        backend = NetworkManager(country='HU')
+        backend.command = Mock(return_value='type managed\n  channel 36 (5180 MHz), width: 80 MHz')
+        backend.nm = Mock(return_value='192.168.0.15/24')
+        self.assertEqual(backend.station_channel(), ('a', 36))
+        backend.nm.return_value = '192.168.4.10/24'
+        with self.assertRaises(ValueError): backend.station_channel()
+
+    def test_camera_survives_idle_and_restart(self):
+        self.recovery.camera_mode(True)
+        self.recovery.tick()
+        self.backend.hotspot_active.return_value=True
+        self.now=2000
+        self.recovery.tick()
+        self.backend.deactivate.assert_not_called()
+        restarted=Recovery(self.backend,self.path,lambda:self.now)
+        restarted.tick()
+        self.assertEqual(restarted.state,'CAMERA_HOTSPOT')
+        with self.assertRaises(ValueError): restarted.connect('Test','password')
+        restarted.camera_mode(False)
+        restarted.tick()
+        self.backend.deactivate.assert_called_once()
+        self.backend.retry_saved.assert_called_once_with()
+        self.backend.hotspot_active.return_value=False
+        self.backend.connected.return_value=True
+        self.backend.reset_mock()
+        self.now+=120
+        restarted.tick()
+        self.backend.activate.assert_not_called()
+        self.assertEqual(restarted.state,'CONNECTED')
+
+    def test_retry_saved_respects_hotspot_autoconnect_exclusion(self):
+        backend=NetworkManager(interface='wlan0',country='HU')
+        with patch.object(backend,'nm') as nm:
+            backend.retry_saved()
+        nm.assert_called_once_with('device','set','wlan0','autoconnect','yes')
+
+    def test_usb_rollback_scoped_to_secondary_device(self):
+        radio=Mock()
+        radio.candidate_ready.return_value=False
+        self.recovery._usb_trial(radio,'Test','password',False)
+        radio.checkpoint.assert_called_once_with(single=True)
+        radio.rollback.assert_called_once()
+        radio.delete_trial.assert_called_once()
+        self.backend.deactivate.assert_not_called()
+
     def test_cloud_outage_alone_does_not_start_hotspot(self):
         self.backend.connected.return_value=True; self.now=999
         self.recovery.tick(); self.backend.activate.assert_not_called()
@@ -149,6 +277,60 @@ class RecoveryTests(unittest.TestCase):
         self.assertIsNone(self.recovery.pending)
         self.assertNotIn('trialProfile',self.path.read_text())
         self.backend.delete_trial.assert_not_called()
+    def test_sharing_is_opt_in_persistent_and_only_changes_active_radio(self):
+        self.assertFalse(self.recovery.status()['shareInternet'])
+        for invalid in (1, 'true', None):
+            with self.assertRaises(ValueError): self.recovery.set_sharing(invalid)
+        self.recovery.set_sharing(True)
+        restarted = Recovery(self.backend, self.path)
+        self.assertTrue(restarted.status()['shareInternet'])
+        self.backend.station_channel.return_value = ('bg', 6)
+        radio = self.backend.shared_radio.return_value
+        radio.profile.return_value = 'virtual'
+        restarted.tick()
+        self.assertTrue(radio.share_internet)
+        self.backend.reset_mock()
+        restarted.set_sharing(False)
+        self.assertFalse(radio.share_internet)
+        radio.isolation.assert_called_once_with(True)
+        self.backend.isolation.assert_not_called()
+        self.backend.remove_shared.assert_not_called()
+        self.assertFalse(json.loads(self.path.read_text())['shareInternet'])
+
+    def test_dedicated_sharing_failure_preserves_previous_setting(self):
+        self.recovery.set_mode('dedicated')
+        self.backend.hotspot_active.return_value = True
+        self.backend.isolation.side_effect = [ValueError('nft failed'), None]
+        with self.assertRaises(ValueError): self.recovery.set_sharing(True)
+        self.assertFalse(self.backend.share_internet)
+        self.assertFalse(json.loads(self.path.read_text()).get('shareInternet', False))
+
+    def test_sharing_rules_follow_routes_and_close_for_recovery(self):
+        for name, uplink in [('ysap0', 'wlan0'), ('wlan0', 'wlan1')]:
+            backend = NetworkManager(interface=name, country='HU')
+            backend.camera = backend.share_internet = True
+            backend.isolation_active = Mock(return_value=True)
+            backend.command = Mock(return_value=json.dumps([
+                dict(dev=d, gateway='192.168.1.1') for d in (name, uplink, 'tun0', 'eth0";bad')]))
+            with patch('network_helper.subprocess.run', return_value=Mock(returncode=0)) as run:
+                backend.isolation(True)
+                rules = run.call_args.kwargs['input']
+                self.assertIn(f'iifname "{name}" oifname {{ "{uplink}" }} ip saddr 192.168.4.0/24',rules)
+                self.assertIn('192.168.0.0/16',rules)
+                self.assertIn('ct state established,related accept',rules)
+                self.assertIn('udp dport 53 accept',rules)
+                self.assertIn('tcp dport 53 accept',rules)
+                self.assertNotIn('dport 22',rules)
+                backend.command.return_value = '[]'
+                backend.isolation(True)
+                self.assertNotIn('dport 53',run.call_args.kwargs['input'])
+                backend.camera = False
+                backend.isolation(True)
+                rules = run.call_args.kwargs['input']
+                self.assertNotIn('1935',rules)
+                self.assertNotIn('ct state',rules)
+                self.assertIn(f'oifname "{name}" drop',rules)
+
     def test_checkpoint_firewall_only_accepts_dhcp_and_local_ipv4_admin(self):
         backend=NetworkManager(country='HU')
         with patch('network_helper.subprocess.run',side_effect=[Mock(returncode=1),Mock(returncode=0)]) as command:
@@ -160,7 +342,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn('iifname "wlan0" drop',rules)
         self.assertIn('oifname "wlan0" drop',rules)
     def test_root_helper_socket_group_does_not_require_chown_capability(self):
-        root=Path(__file__).parent
+        root=Path(__file__).resolve().parents[1]
         unit=(root/'scripts/y-scores-network.service').read_text()
         source=(root/'network_helper.py').read_text()
         self.assertIn('User=root\nGroup=yscores',unit)

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Y-Scores OBS</title>
+  <style>
+    body { margin: 0; background: transparent; font: 600 26px system-ui, sans-serif; color: white }
+    main { display: inline-flex; align-items: flex-start; background: #142237; padding: 12px 20px; gap: 24px; border-radius: 8px }
+    [hidden] { display: none }
+    section { display: grid; grid-template-columns: auto auto; align-items: baseline; gap: 0 12px }
+    strong, time { font-size: 34px; font-variant-numeric: tabular-nums }
+    small { grid-column: span 2; color: #ffd269; font-size: 18px }
+  </style>
+  <script src="/overlay.js" defer></script>
+</head>
+<body>
+  <main hidden>
+    <section><span></span><strong></strong><small></small></section>
+    <section><span id="period"></span><time></time></section>
+    <section><span></span><strong></strong><small></small></section>
+  </main>
+</body>
+</html>

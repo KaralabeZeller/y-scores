@@ -7,7 +7,7 @@ from unittest.mock import patch
 from live_scoreboard import Feed, Renderer, display_color
 from live_state import project, timeout_details
 from manual_match import ManualMatch, SETTINGS
-import test_live_state
+from tests import test_live_state
 
 
 class DisplayLayoutTests(unittest.TestCase):
@@ -21,7 +21,7 @@ class DisplayLayoutTests(unittest.TestCase):
         self.view=project(self.snapshot)
         self.view.update(timeout_seconds=42,timeout_team=1)
         for team,color in zip(self.view['teams'],[(0,0,0),(40,125,255)]):team['color']=color
-        self.renderer=Renderer(Path(__file__).parent/'fonts')
+        self.renderer=Renderer(Path(__file__).resolve().parents[1]/'fonts')
 
     def test_long_team_name_moves_one_pixel_without_touching_other_panels(self):
         self.view['teams'][0]['name']='A VERY LONG TEAM NAME'
@@ -44,7 +44,7 @@ class DisplayLayoutTests(unittest.TestCase):
         self.view['teams'][0]['name']='ANOTHER LONG TEAM NAME'
         with patch('live_scoreboard.time.monotonic',return_value=120):
             changed=self.renderer.render(self.view)
-            fresh=Renderer(Path(__file__).parent/'fonts').render(self.view)
+            fresh=Renderer(Path(__file__).resolve().parents[1]/'fonts').render(self.view)
         self.assertEqual(changed.tobytes(),fresh.tobytes())
 
     def test_requester_and_countdown_follow_same_effective_event(self):

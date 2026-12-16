@@ -1,0 +1,25 @@
+name: y-scores-receiver
+services:
+  receiver:
+    build: .
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${RECEIVER_BIND:-127.0.0.1}:${SFTP_PORT:-22822}:2222"
+      - "127.0.0.1:${DASHBOARD_PORT:-8787}:8080"
+    environment:
+      LIVE_ROOT: "${GROWING_DIR:-${RECORDINGS_DIR:-./data}/growing}"
+      FINAL_ROOT: "${OUTPUT_DIR:-${RECORDINGS_DIR:-./data}/library}"
+    volumes:
+      - ./authorized_keys:/etc/receiver_keys:ro
+      - hostkeys:/keys
+      - ${RECORDINGS_DIR:-./data}/incoming:/jail/incoming
+      - ${OUTPUT_DIR:-${RECORDINGS_DIR:-./data}/library}:/library
+      - ${GROWING_DIR:-${RECORDINGS_DIR:-./data}/growing}:/growing
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/api/status',timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+volumes:
+  hostkeys:

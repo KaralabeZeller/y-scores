@@ -1,0 +1,534 @@
+"""Optional single-camera recorder. Only small JSON messages cross into the admin."""
+import csv
+from urllib.parse import urlsplit
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from uuid import uuid4
+
+STATE = Path('/var/lib/y-scores')
+RUNTIME = Path('/run/y-scores-video')
+SYSTEM_DISK = Path('/var/lib/y-scores-video')
+DISK = Path(os.getenv('Y_SCORES_RECORDING_DISK', '/mnt/y-scores-video'))
+MODES = ('off', 'match', 'continuous')
+
+
+def write_json(path, data):
+    tmp = path.with_suffix('.tmp')
+    with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), 'w') as stream:
+        json.dump(data, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(path)
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def settings(state):
+    saved = read_json(state / 'video-settings.json')
+    source = saved.get('source', os.getenv('VIDEO_SOURCE', ''))
+    remote = os.getenv('VIDEO_REMOTE', '')
+    return dict(source=source, listen=os.getenv('VIDEO_LISTEN') == '1',
+                court=os.getenv('VIDEO_COURT_ID', ''), limit=os.getenv('VIDEO_BWLIMIT', '1M'),
+                provider='existing' if remote else 'local', destination=remote, revision='') | saved
+
+
+def public_settings(config):
+    return dict({k: config[k] for k in ('court', 'limit', 'listen', 'provider', 'destination', 'revision')},
+                smbHost=config.get('smbHost', ''), smbUser=config.get('smbUser', ''),
+                hasSource=bool(config['source']), hasKey=bool(config.get('key')))
+
+
+def validate_settings(state, data):
+    current = status(state)['settings']
+    if data.get('revision') != current['revision']:
+        raise ValueError('Settings changed. Reload before saving.')
+    saved = read_json(state / 'video-settings.json')
+    config = {}
+    for field in ('court', 'limit', 'destination', 'provider', 'source'):
+        value = data.get(field, '')
+        if not isinstance(value, str) or not value.isprintable() or len(value) > 1024:
+            raise ValueError('Invalid video setting')
+        config[field] = value.strip()
+    if not config['source']:
+        if 'source' in saved:
+            config['source'] = saved['source']
+        else:
+            del config['source']
+    config['listen'] = data.get('listen') is True
+    if 'source' in config:
+        try:
+            url = urlsplit(config['source'])
+            if not url.hostname or url.port == 0:
+                raise ValueError
+            command(config['source'], config['listen'])
+        except ValueError:
+            raise ValueError('Use RTSP or RTMP. Push requires RTMP.') from None
+    elif not current['hasSource'] or config['listen'] != current['listen']:
+        raise ValueError('Enter the camera URL')
+    if len(config['court']) > 64 or not re.fullmatch(r'[1-9][0-9]{0,5}[kKmM]', config['limit']):
+        raise ValueError('Use a court ID up to 64 characters and a bandwidth such as 512K or 1M')
+    provider = config['provider']
+    dest = config['destination']
+    if provider == 'local':
+        config['destination'] = ''
+    elif provider == 'smb':
+        host, user = data.get('smbHost'), data.get('smbUser')
+        if not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', host):
+            raise ValueError('Enter the PC name or IP address')
+        if not isinstance(user, str) or not user.isprintable() or not 1 <= len(user) <= 128:
+            raise ValueError('Enter the Windows share user')
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_. -]*(?:/[A-Za-z0-9_][A-Za-z0-9_. -]*)*', dest) or '..' in dest:
+            raise ValueError('Enter Share/folder without the PC name')
+        password = data.get('smbPassword', '')
+        if not isinstance(password, str) or not password.isprintable() or len(password) > 512:
+            raise ValueError('Invalid share password')
+        if password:
+            try:
+                secret = subprocess.run(['rclone', 'obscure', '-'], input=password, text=True,
+                                        capture_output=True, check=True, timeout=5).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                raise ValueError('Install the video service before configuring Windows storage') from None
+        elif host == saved.get('smbHost') and user == saved.get('smbUser') and saved.get('smbPass'):
+            secret = saved['smbPass']
+        else:
+            raise ValueError('Enter the password for this PC and user')
+        config.update(smbHost=host, smbUser=user, smbPass=secret)
+    elif provider in ('gcs', 'existing'):
+        pattern = (r'[a-z0-9][a-z0-9._-]{1,61}[a-z0-9](?:/.*)?' if provider == 'gcs'
+                   else r'[a-zA-Z0-9_][a-zA-Z0-9_-]*:.*')
+        if not re.fullmatch(pattern, dest) or not re.fullmatch(r'[a-zA-Z0-9_./: -]+', dest) or '..' in dest:
+            raise ValueError('Enter bucket/folder or a configured remote:folder')
+    else:
+        raise ValueError('Invalid upload provider')
+    if provider == 'gcs' or saved.get('key'):
+        key = data.get('key', saved.get('key')) if provider == 'gcs' else saved['key']
+        if not isinstance(key, dict) or key.get('type') != 'service_account' or not all(
+                isinstance(key.get(k), str) and key[k] for k in ('client_email', 'private_key')):
+            raise ValueError('Select a Google service account JSON key')
+        config['key'] = {k: key[k] for k in ('type', 'client_email', 'private_key')}
+        config['key']['token_uri'] = 'https://oauth2.googleapis.com/token'
+    return config
+
+
+def save_settings(state, data):
+    config = validate_settings(state, data)
+    config['revision'] = uuid4().hex
+    write_json(state / 'video-settings.json', config)
+    return status(state)
+
+
+def listener_info(config, interfaces):
+    """Expose the local bind address, never a camera credential or custom key."""
+    import ipaddress
+    preferred = os.getenv('Y_SCORES_WIFI_INTERFACE', 'wlan0')
+    choices = sorted(interfaces, key=lambda pair: (pair[0] != preferred, pair[0]))
+    info = dict(addresses=[dict(name=name, ip=ip) for name, ip in choices])
+    if config.get('listen'):
+        try:
+            url = urlsplit(config['source'])
+            if url.scheme == 'rtmp':
+                ip = str(ipaddress.IPv4Address(url.hostname))
+                port = url.port or 1935
+                info.update(ip=ip, port=port, standard=config['source'] in (
+                    f'rtmp://{ip}:{port}/live/court2', f'rtmp://{ip}/live/court2'))
+        except (ValueError, KeyError, TypeError):
+            pass
+    return info
+
+
+def status(state):
+    from local_access import lan_interfaces
+    result = read_json(RUNTIME / 'video-status.json')
+    result['online'] = 0 <= time.time() - result.get('at', 0) < 15
+    saved = settings(state)
+    config = public_settings(saved)
+    result['listener'] = listener_info(saved, lan_interfaces())
+    active = result.get('active', {})
+    if 'source' not in read_json(state / 'video-settings.json') and active.get('hasSource'):
+        config['hasSource'] = True
+    result['settings'] = config if config['revision'] else active or config
+    result['mode'] = read_json(state / 'video-mode.json').get('mode', 'off')
+    return result
+
+
+def set_mode(state, mode):
+    if mode not in MODES:
+        raise ValueError('Invalid video mode')
+    if mode != 'off' and not status(state)['online']:
+        raise ValueError('Video service unavailable')
+    write_json(state / 'video-mode.json', {'mode': mode})
+    return status(state)
+
+
+def publish_context(server):
+    device = server.device
+    previous = None
+    last = 0
+    while not device.stop.wait(1):
+        try:
+            if not (RUNTIME / 'video-status.json').exists():
+                continue
+            with device.lock:
+                settings = device.effective_settings()
+            context = dict(deviceId=server.identity.public()['id'], mode=settings['mode'],
+                           matchId=settings.get('match_id') if settings['mode'] == 'match' else None)
+            if settings['mode'] == 'manual':
+                with device.manual.lock:
+                    game = device.manual.data
+                    context.update(localGameId=device.manual.game_id, matchId=game.get('platformMatchId'),
+                                   finished=bool(game.get('finished')), started=bool(
+                                       game['running'] or game['elapsed'] or game['period'] > 1 or game.get('platformMatchId')))
+            if context != previous or time.monotonic() - last >= 5:
+                write_json(RUNTIME / 'video-context.json', dict(context, at=time.time()))
+                previous, last = context, time.monotonic()
+        except (OSError, ValueError, KeyError):
+            continue
+
+
+def wanted(mode, context):
+    if mode == 'continuous':
+        return True
+    if mode != 'match' or context.get('finished'):
+        return False
+    return (context.get('mode') == 'match' and bool(context.get('matchId'))) or (
+        context.get('mode') == 'manual' and bool(context.get('started')))
+
+
+def command(source, listen, seconds=60):
+    if source.startswith('rtsp://') and not listen:
+        options = ['-rtsp_transport', 'tcp']
+    elif source.startswith('rtmp://'):
+        options = ['-listen', '1'] if listen else []
+    else:
+        raise ValueError('Expected RTSP pull or RTMP pull/listen')
+    return ['ffmpeg', '-nostdin', '-loglevel', 'error', *options, '-i', source,
+            '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-f', 'segment',
+            '-segment_format', 'mpegts', '-segment_time', str(seconds),
+            '-segment_list', 'closed.csv', '-segment_list_type', 'csv', '%08d.ts']
+
+
+def finalize(folder, video, timing, metadata):
+    # Publish a directory only after both files are closed. Recover interrupted moves on boot.
+    target = folder.parent / (folder.stem + '-' + video.stem + '.part')
+    target.mkdir(exist_ok=True)
+    write_json(target / 'metadata.json', dict(metadata, sequence=int(video.stem),
+               mediaSeconds=timing, lastWriteAt=video.stat().st_mtime,
+               bytes=video.stat().st_size, interrupted=timing is None))
+    video.rename(target / 'video.ts')
+    target.rename(target.with_suffix('.ready'))
+
+
+def recover(root):
+    for part in root.glob('*.part'):
+        if (part / 'video.ts').exists() and (part / 'metadata.json').exists():
+            part.rename(part.with_suffix('.ready'))
+    for folder in root.glob('*.capture'):
+        metadata = read_json(folder / 'session.json')
+        for video in folder.glob('*.ts'):
+            if video.stat().st_size:
+                finalize(folder, video, None, metadata)
+            else:
+                video.unlink()
+        for name in ('closed.csv', 'session.json', 'session.tmp'):
+            (folder / name).unlink(missing_ok=True)
+        folder.rmdir()
+
+
+def waiting_for_publisher(pid):
+    """Distinguish an idle FFmpeg listener from a stalled RTMP handshake on Linux."""
+    try:
+        sockets = set()
+        for fd in Path(f'/proc/{pid}/fd').iterdir():
+            try:
+                sockets.add(os.readlink(fd))
+            except FileNotFoundError:
+                continue  # The process closed this descriptor during enumeration.
+        for table in ('tcp', 'tcp6'):
+            path = Path('/proc/net') / table
+            if not path.exists():
+                continue
+            for line in path.read_text().splitlines()[1:]:
+                fields = line.split()
+                if len(fields) >= 10 and fields[3] == '0A' and f'socket:[{fields[9]}]' in sockets:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+class Capture:
+    def __init__(self, root, args, context, court=None):
+        self.folder = root / (time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + '-' + uuid4().hex + '.capture')
+        self.folder.mkdir()
+        self.metadata = dict(session=self.folder.stem, courtId=court, openedAt=time.time(), contexts=[context])
+        self.save()
+        self.offset = 0
+        self.completed_bytes = self.segments = 0
+        self.last_bytes = 0
+        self.listen = '-listen' in args
+        self.last_change = time.monotonic()
+        self.process = subprocess.Popen(args, cwd=self.folder, stderr=subprocess.DEVNULL)
+
+    def save(self):
+        write_json(self.folder / 'session.json', self.metadata)
+
+    def poll(self, context):
+        if context != self.metadata['contexts'][-1]:
+            self.metadata['contexts'].append(context)
+            self.save()
+        if 'firstDataAt' not in self.metadata and any(p.stat().st_size for p in self.folder.glob('*.ts')):
+            self.metadata['firstDataAt'] = time.time()
+            self.save()
+        listing = self.folder / 'closed.csv'
+        if listing.exists():
+            with listing.open('rb') as stream:
+                stream.seek(self.offset)
+                while (line := stream.readline()).endswith(b'\n'):
+                    name, start, end = next(csv.reader([line.decode()]))
+                    if not re.fullmatch(r'\d{8}\.ts', name):
+                        raise ValueError('Invalid segment name')
+                    self.completed_bytes += (self.folder / name).stat().st_size
+                    self.segments += 1
+                    finalize(self.folder, self.folder / name, [float(start), float(end)], self.metadata)
+                    self.offset = stream.tell()
+                    self.metadata['contexts'] = [context]
+                    self.save()
+        total = self.completed_bytes + sum(p.stat().st_size for p in self.folder.glob('*.ts'))
+        if total != self.last_bytes:
+            self.last_bytes = total
+            self.last_change = time.monotonic()
+        if self.process.poll() is not None:
+            return False
+        if self.listen and not total and waiting_for_publisher(self.process.pid):
+            self.last_change = time.monotonic()
+        return time.monotonic() - self.last_change < 30
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self.poll(self.metadata['contexts'][-1])
+        recover(self.folder.parent)
+
+
+def update_stats(stream, report):
+    for line in stream:
+        try:
+            stats = json.loads(line).get('stats') or {}
+            if stats:
+                report.update(done=stats.get('bytes', 0), size=stats.get('totalBytes', 0),
+                              speed=stats.get('speed', 0), eta=stats.get('eta'))
+        except (ValueError, AttributeError):
+            continue
+
+
+def run_transfer(args, report, env):
+    with subprocess.Popen(args + ['--use-json-log', '--stats', '1s', '--stats-log-level', 'NOTICE'],
+                          env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+        reader = threading.Thread(target=update_stats, args=(proc.stderr, report), daemon=True)
+        reader.start()
+        try:
+            code = proc.wait(timeout=1800)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            reader.join()
+        if code:
+            raise subprocess.CalledProcessError(code, 'rclone')
+
+
+def transfer(folder, remote, limit, report=None, env=None):
+    if report is None:
+        report = {}
+    dest = remote.rstrip('/') + '/' + folder.stem
+    common = ['--bwlimit', limit, '--retries', '1', '--transfers', '1', '--checkers', '1']
+    for operation in (['copy', '--immutable'], ['check', '--one-way', '--download']):
+        args = ['rclone', *operation, str(folder), dest, *common]
+        report.update(phase=operation[0], done=0, size=0, speed=0, eta=None)
+        run_transfer(args, report, env)
+    folder.rename(folder.with_suffix('.verified'))
+
+
+def upload_target(config):
+    if config['provider'] == 'smb':
+        env = dict(os.environ, RCLONE_CONFIG_YSWINDOWS_TYPE='smb',
+                   RCLONE_CONFIG_YSWINDOWS_HOST=config['smbHost'],
+                   RCLONE_CONFIG_YSWINDOWS_USER=config['smbUser'],
+                   RCLONE_CONFIG_YSWINDOWS_PASS=config['smbPass'])
+        return 'yswindows:' + config['destination'], env
+    if config['provider'] == 'gcs':
+        env = dict(os.environ, RCLONE_CONFIG_YSVIDEO_TYPE='google cloud storage',
+                   RCLONE_CONFIG_YSVIDEO_SERVICE_ACCOUNT_CREDENTIALS=json.dumps(config['key']))
+        return 'ysvideo:' + config['destination'], env
+    return config['destination'], None
+
+
+def test_delivery(state, data, action):
+    config = validate_settings(state, data)
+    remote, env = upload_target(config)
+    if not remote or action not in ('connect', 'upload'):
+        raise ValueError('Select an upload destination')
+    env = dict(env or os.environ, RCLONE_CONFIG='/var/lib/y-scores-video/rclone.conf')
+
+    def run(*args, payload=None):
+        try:
+            return subprocess.run(['rclone', *args, '--retries', '1', '--low-level-retries', '1'],
+                                  input=payload, stdout=subprocess.PIPE if args[0] == 'cat' else subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, env=env, timeout=12, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError('Check the destination, network and account permissions') from None
+
+    if action == 'connect':
+        run('lsf', remote, '--max-depth', '1')
+    else:
+        probe = remote.rstrip('/') + '/ys-test-' + uuid4().hex + '.txt'
+        payload = uuid4().hex.encode()
+        run('rcat', probe, payload=payload)
+        if run('cat', probe, '--count', '33') != payload:
+            raise ValueError('Uploaded test file did not verify')
+    return {'ok': True}
+
+
+def uploads(root, stop, report):
+    next_folder = 0
+    while not stop.is_set():
+        pending = sorted(root.glob('*.ready'))
+        config = settings(STATE)
+        remote, env = upload_target(config)
+        report.update(uploading=False, remote=bool(remote), phase=None, segment=None)
+        if not pending or not remote:
+            report.update(uploadError=False, retryAt=None)
+            stop.wait(3)
+            continue
+        next_folder %= len(pending)
+        for folder in pending[next_folder:] + pending[:next_folder]:
+            if stop.is_set() or settings(STATE)['revision'] != config['revision']:
+                break
+            report.update(uploading=True, segment=folder.stem, uploadError=False, retryAt=None,
+                          target=config['destination'])
+            try:
+                transfer(folder, remote, config['limit'], report, env)
+                report.update(lastVerified=time.time())
+            except (OSError, subprocess.SubprocessError):
+                report.update(uploadError=True, uploading=False, retryAt=time.time() + 30)
+                next_folder = pending.index(folder) + 1
+                for _ in range(30):
+                    if stop.wait(1) or settings(STATE)['revision'] != config['revision']:
+                        break
+                break
+
+
+def queue_counts(root):
+    # The upload thread can spend minutes inside rclone as new recordings arrive.
+    pending = verified = 0
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name.endswith('.ready') and entry.is_dir():
+                pending += 1
+            elif entry.name.endswith('.verified') and entry.is_dir():
+                verified += 1
+    return dict(pending=pending, verified=verified)
+
+
+def disk_available():
+    # A systemd ReadWritePaths bind mount alone must never qualify as a recording disk.
+    if DISK == SYSTEM_DISK:
+        return DISK.is_dir() and not DISK.is_symlink()
+    return DISK.is_mount() and DISK.stat().st_dev != DISK.parent.stat().st_dev
+
+
+def main():
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    report = {}
+    next_scan = 0
+    camera = None
+    root = DISK / 'recordings'
+    capture = uploader = None
+    retry = tail = 0
+    context = {}
+    try:
+        while not stop.is_set():
+            config = settings(STATE)
+            active = public_settings(config)
+            if not disk_available():
+                write_json(RUNTIME / 'video-status.json', dict(at=time.time(), state='disk', active=active))
+                if uploader:
+                    return
+                stop.wait(3)
+                continue
+            if not uploader:
+                root.mkdir(exist_ok=True)
+                recover(root)
+                uploader = threading.Thread(target=uploads, daemon=True, args=(
+                    root, stop, report))
+                uploader.start()
+            if time.monotonic() >= next_scan:
+                report.update(queue_counts(root))
+                next_scan = time.monotonic() + 3
+            usage = shutil.disk_usage(root)
+            free = usage.free
+            current = (config['source'], config['listen'], config['court'])
+            if camera != current:
+                if capture:
+                    capture.close()
+                    capture = None
+                camera = current
+                retry = 0
+            mode = read_json(STATE / 'video-mode.json').get('mode', 'off')
+            sample = read_json(RUNTIME / 'video-context.json')
+            observed = sample.pop('at', 0)
+            if 0 <= time.time() - observed < 15:
+                if sample != {k:v for k,v in context.items() if k != 'observedAt'}:
+                    context = dict(sample, observedAt=observed)
+            elif context:
+                context = {}
+            reserve = 10 if DISK == SYSTEM_DISK else 2
+            low = free < reserve * 1024**3
+            if mode == 'match' and wanted(mode, context):
+                tail = time.monotonic() + 30
+            elif mode != 'match':
+                tail = 0
+            run = bool(config['source']) and not low and (wanted(mode, context) or time.monotonic() < tail)
+            if capture and (not run or not capture.poll(context)):
+                capture.close()
+                capture = None
+                retry = time.monotonic() + (5 if run else 0)
+            if run and not capture and time.monotonic() >= retry:
+                capture = Capture(root, command(config['source'], config['listen']), context, config['court'])
+            state = 'low' if low else 'idle'
+            if not config['source']:
+                state = 'unconfigured'
+            if run:
+                state = 'recording' if capture and capture.last_bytes else 'waiting'
+            write_json(RUNTIME / 'video-status.json', dict(report, at=time.time(), state=state, free=free,
+                       systemDisk=DISK == SYSTEM_DISK, reserve=reserve, active=active, total=usage.total, match=context.get('matchId') or context.get('localGameId'),
+                       startedAt=capture.metadata.get('firstDataAt') if capture else None,
+                       captured=capture.last_bytes if capture else 0, segments=capture.segments if capture else 0,
+                       session=capture.folder.stem if capture else None))
+            stop.wait(1)
+    finally:
+        stop.set()
+        if capture:
+            capture.close()
+
+
+if __name__ == '__main__':
+    main()

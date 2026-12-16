@@ -90,6 +90,132 @@ class AdminTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as error: self.request('/api/config',DEFAULTS,cookie)
         self.assertEqual(error.exception.code,403); error.exception.close()
         self.server.device.apply.assert_not_called()
+
+    def test_video_controls_require_login_and_csrf_and_preserve_scoreboard_settings(self):
+        from unittest.mock import patch
+        import time
+        import video_recorder
+        root = Path(self.tmp.name)
+        device = Device(root/'config.json', 'https://example.invalid', ROOT/'fonts')
+        self.server.device = device
+        with self.assertRaises(HTTPError) as error:
+            self.request('/api/video')
+        self.assertEqual(error.exception.code, 401)
+        error.exception.close()
+        cookie = self.login()
+        with patch.object(video_recorder, 'RUNTIME', root):
+            video_recorder.write_json(root/'video-status.json', dict(at=time.time(), state='idle'))
+            with self.request('/api/video', cookie=cookie) as response:
+                self.assertEqual(json.load(response)['mode'], 'off')
+            with self.request('/api/video', {'mode':'continuous'}, cookie) as response:
+                self.assertEqual(json.load(response)['mode'], 'continuous')
+            self.csrf = ''
+            with self.assertRaises(HTTPError) as error:
+                self.request('/api/video', {'mode':'off'}, cookie)
+            self.assertEqual(error.exception.code, 403)
+            error.exception.close()
+            self.assertEqual(video_recorder.status(root)['mode'], 'continuous')
+            self.assertEqual(device.settings()['mode'], 'logo')
+
+    def test_confirmed_protocol_start_takes_control_only_after_validation(self):
+        device = Device(Path(self.tmp.name)/'config.json', 'https://example.invalid', ROOT/'fonts')
+        self.server.device = device
+        cookie = self.login()
+        roster = self.server.platform.roster
+        roster.lock = threading.RLock()
+        start = dict(action='startPrepared',matchId=A,revision=0,takeControl=True)
+        before = device.settings()
+        roster.binding.side_effect = ValueError('No grant')
+        with self.assertRaises(HTTPError) as denied:
+            self.request('/api/manual', start, cookie)
+        self.assertEqual(denied.exception.code,400)
+        denied.exception.close()
+        self.assertEqual(device.settings(),before)
+        roster.binding.side_effect = None
+        roster.binding.return_value = dict(matchId=A,grantId=B,device='test',ownershipRevision=3,
+            teams=[dict(id=A,name='Home',players=[]),dict(id=B,name='Away',players=[])])
+        with self.request('/api/manual',start,cookie) as response:
+            state = json.load(response)
+        self.assertEqual(state['platformMatchId'], A)
+        self.assertFalse(state['running'])
+        self.assertEqual(device.settings()['mode'],'manual')
+        self.assertTrue(device.control.value['localTakeover'])
+
+    def test_prepared_recording_starts_and_finishes_from_manual_http_controls(self):
+        device = Device(Path(self.tmp.name)/'config.json', 'https://example.invalid', ROOT/'fonts')
+        self.server.device = device
+        cookie = self.login()
+        roster = self.server.platform.roster
+        roster.lock = threading.RLock()
+        roster.binding.return_value = dict(matchId=A, grantId=B, device='test', ownershipRevision=3,
+                                          teams=[dict(id=A,name='Home'),dict(id=B,name='Away')])
+        start = dict(action='startPrepared',matchId=A,revision=0)
+        with self.assertRaises(HTTPError) as denied:
+            self.request('/api/manual', start, cookie)
+        self.assertEqual(denied.exception.code,400)
+        denied.exception.close()
+        with self.request('/api/config', {'mode':'manual'},cookie):
+            pass
+        with self.request('/api/manual',start,cookie) as response:
+            state=json.load(response)
+            self.assertEqual(state['platformMatchId'],A)
+            self.assertEqual(state['platformTeamIds'],[A,B])
+        with self.request('/api/manual',dict(action='finish',revision=1),cookie) as response:
+            self.assertTrue(json.load(response)['finished'])
+        self.assertEqual(device.manual.journal.pending('test',3)[0][1:],(A,B,0))
+
+    def test_friendly_match_and_read_only_overlay(self):
+        device = Device(Path(self.tmp.name)/'config.json', 'https://example.invalid', ROOT/'fonts')
+        self.server.device = device
+        cookie = self.login()
+        self.server.platform.roster.public.return_value = {'matchId': A, 'teams': []}
+        with self.assertRaises(HTTPError) as denied:
+            self.request('/api/prepared-roster')
+        self.assertEqual(denied.exception.code, 401)
+        denied.exception.close()
+        with self.request('/api/prepared-roster', cookie=cookie) as response:
+            self.assertEqual(json.load(response)['roster']['matchId'], A)
+        with self.assertRaises(HTTPError) as denied:
+            self.request('/api/overlay-link')
+        self.assertEqual(denied.exception.code, 401)
+        denied.exception.close()
+        with self.request('/api/overlay-link', cookie=cookie) as response:
+            key = json.load(response)['path'].split('#')[1]
+        request = Request(self.base+'/api/overlay', headers={'Authorization':'Bearer '+key})
+        with urlopen(request) as response:
+            self.assertEqual(json.load(response), {'active':False})
+        with self.request('/api/config', {'mode':'manual'}, cookie):
+            pass
+        with self.request('/api/manual', {'action':'teamPenalty', 'team':0, 'revision':0}, cookie) as response:
+            penalty = json.load(response)['teams'][0]['penalties'][0]
+            self.assertIsNone(penalty['number'])
+        with self.request('/api/manual', {'action':'goal', 'team':1, 'delta':1, 'revision':1}, cookie):
+            pass
+        with self.assertRaises(HTTPError) as denied:
+            self.request('/api/manual/games')
+        self.assertEqual(denied.exception.code, 401)
+        denied.exception.close()
+        with self.request('/api/manual/games', cookie=cookie) as response:
+            game = json.load(response)['games'][0]
+            self.assertTrue(game['active'])
+        with self.request('/api/manual/games/'+game['id']+'?after=1', cookie=cookie) as response:
+            self.assertEqual([e['action'] for e in json.load(response)['events']], ['teamPenalty','goal'])
+        device.render()
+        with urlopen(request) as response:
+            teams = json.load(response)['teams']
+            self.assertEqual(teams[0], {'name':'Team A', 'score':0, 'penalties':[120]})
+            self.assertEqual(teams[1]['score'], 1)
+        restarted = Device(device.path, device.base, ROOT/'fonts')
+        self.assertEqual(restarted.overlay_key(), key)
+        self.assertEqual(restarted.friendly_overlay()['teams'], teams)
+        with self.request('/api/manual', {'action':'removePenalty', 'team':0, 'id':penalty['id'], 'revision':2}, cookie):
+            pass
+        with urlopen(request) as response:
+            self.assertEqual(json.load(response)['teams'][0]['penalties'], [])
+        with self.assertRaises(HTTPError) as denied:
+            self.request('/api/overlay')
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
     def test_display_test_requires_session_and_csrf(self):
         self.server.device.set_display_test.return_value={'active':True}
         with self.assertRaises(HTTPError) as error: self.request('/api/display-test',{'action':'start'})
@@ -102,6 +228,27 @@ class AdminTests(unittest.TestCase):
         with self.request('/api/display-test',{'action':'start'},cookie) as response:
             self.assertTrue(json.load(response)['active'])
         self.server.device.set_display_test.assert_called_once_with({'action':'start'})
+    def test_admin_has_offline_guide_and_qr_assets(self):
+        with self.request('/') as response:
+            html = response.read().decode()
+        for asset in ('/assets/admin-guide.js', '/assets/wifi-qr.js'):
+            self.assertIn(asset, html)
+            with self.request(asset) as response:
+                self.assertEqual(response.headers.get_content_type(), 'text/javascript')
+                self.assertGreater(len(response.read()), 100)
+        self.assertIn('/assets/admin.css', html)
+        for path, mime in (('/assets/admin.css', 'text/css'), ('/overlay', 'text/html'),
+                           ('/overlay.js', 'text/javascript')):
+            with self.request(path) as response:
+                self.assertEqual(response.headers.get_content_type(), mime)
+                self.assertGreater(len(response.read()), 100)
+        self.assertIn('id="hotspotQR"', html)
+        self.assertNotIn('WIFI:T:WPA;', html)
+        with self.assertRaises(HTTPError) as error:
+            self.request('/assets/other.js')
+        self.assertIn(error.exception.code, (401,404))
+        error.exception.close()
+
     def test_return_to_platform_requires_pin_session_and_csrf(self):
         self.server.device.resume_platform.return_value={'local_takeover':False}
         with self.assertRaises(HTTPError) as error: self.request('/api/platform/resume',{})

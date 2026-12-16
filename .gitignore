@@ -6,6 +6,15 @@ state/
 device-config.json
 admin-pin.txt
 .env
+.env.*
+!.env.example
+*.sqlite3
+*.sqlite3-*
+rclone.conf
+video-settings.json
+prepared-roster.json
+network-state.json
+device-identity.json
 dist/
 
 # Private release signing material belongs outside the checkout.

@@ -238,7 +238,7 @@ class Renderer:
                 penalties=(penalties+penalties)[start:start+3]
             for index,(number,remaining) in enumerate(penalties):
                 y=40+index*8
-                number_tile=self.tile(f'#{number}',yellow)
+                number_tile=self.tile('2m' if number is None else f'#{number}',yellow)
                 timer_tile=self.tile(clock(remaining),yellow)
                 im.paste(number_tile,(offset,y))
                 im.paste(timer_tile,(offset+64-timer_tile.width,y))

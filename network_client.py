@@ -20,7 +20,12 @@ class Network:
                 data.extend(part)
                 if len(data) > 32768: raise ValueError('Network helper response too large')
             response = json.loads(data)
-            if response.get('error'): raise ValueError(response['error'])
+            # A status snapshot can include the last connection attempt's error.
+            # Failed requests instead return only an error, without a snapshot.
+            snapshot = (action == 'status' and response.get('available') is True
+                        and bool(response.get('state')))
+            if response.get('error') and not snapshot:
+                raise ValueError(response['error'])
             return response
     def status(self):
         try: return self.request('status')

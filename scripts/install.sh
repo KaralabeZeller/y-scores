@@ -93,7 +93,11 @@ python3 -m venv "$release/.venv"
 verify_dir=$(mktemp -d /var/tmp/y-scores-verify.XXXXXX)
 python3 -m venv "$verify_dir/.venv"
 "$verify_dir/.venv/bin/python" -m pip install -r "$release/requirements.txt" -r "$release/requirements-release.txt"
-(cd "$release" && "$verify_dir/.venv/bin/python" -m unittest discover -p 'test_*.py')
+# Copy only test sources. Never include the companion or its runtime data.
+install -d "$release/tests"
+install -m 644 "$source_dir/tests/__init__.py" "$source_dir"/tests/test_*.py "$release/tests/"
+(cd "$release" && "$verify_dir/.venv/bin/python" -B -m unittest discover -s tests -t . -p 'test_*.py')
+mv "$release/tests" "$verify_dir/tests"
 rm -rf -- "$verify_dir"
 verify_dir=''
 # Root-run tests cannot detect unreadable assets for the actual service account.
@@ -204,7 +208,8 @@ done
 systemctl enable y-scores.service
 if [[ $enable_updater == true ]]; then systemctl enable --now y-scores-updater.service; fi
 if [[ $enable_network_helper == true ]]; then
-  systemctl enable --now y-scores-network.service
+  systemctl enable y-scores-network.service
+  systemctl restart y-scores-network.service
 elif systemctl is-enabled --quiet y-scores-network.service 2>/dev/null; then
   # Refresh the constrained helper after a compatible application upgrade.
   systemctl restart y-scores-network.service

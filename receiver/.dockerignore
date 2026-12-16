@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!sshd_config
+!receiver.py
+!rolling.py
+!start.sh
+!dashboard.html

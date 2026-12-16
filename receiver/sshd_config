@@ -1,0 +1,13 @@
+Port 2222
+HostKey /keys/host_ed25519
+AllowUsers uploader
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AuthorizedKeysFile /etc/uploaders
+DisableForwarding yes
+PermitTTY no
+ChrootDirectory /jail
+Subsystem sftp internal-sftp
+ForceCommand internal-sftp -d /incoming -u 0022 -P symlink,hardlink

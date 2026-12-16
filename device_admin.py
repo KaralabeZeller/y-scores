@@ -13,7 +13,7 @@ import signal
 import socket
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 from matrix_output import create_matrix, fill_framebuffer, TOPOLOGIES
 from PIL import Image
@@ -21,8 +21,11 @@ from live_scoreboard import Feed, Renderer
 from device_model import DEFAULTS, validate_config, save_config
 from device_screens import Screens
 import display_test
+import video_recorder
+import network_diagnostics
 from device_identity import Identity
 from platform_client import Platform
+from prepared_roster import PreparedRoster
 from network_client import Network
 from local_access import admin_access
 from manual_match import ManualMatch, Conflict
@@ -45,7 +48,7 @@ def existing_installation(config_path,pin_path):
 class Device:
     def __init__(self,path,base,fonts):
         self.path=path; self.base=base
-        self.lock=threading.RLock(); self.apply_lock=threading.Lock(); self.stop=threading.Event()
+        self.lock=threading.RLock(); self.apply_lock=threading.RLock(); self.stop=threading.Event()
         self.config=validate_config(json.loads(path.read_text()) if path.exists() else DEFAULTS)
         self.layout_path=path.parent/'display-layout.json'
         layout=json.loads(self.layout_path.read_text()) if self.layout_path.exists() else {}
@@ -326,6 +329,7 @@ class Device:
             return dict(config=self.effective_settings(),effective_mode='test' if test['active'] else ('logo' if blocked else self.effective_settings()['mode']),
                         display_test=test,
                         local_takeover=self.control.value['localTakeover'],
+                        local_selection=self.control.value.get('localSelectionRevision') is not None,
                         platform_assignment=copy.deepcopy(self.control.desired),
                         platform_available=available,manual=manual,active_match_id=self.active_id if not blocked and selected['mode'] in ('match','court') else None,match=view,error=self.error,
                         installedVersion=release_version(ROOT,os.environ.get('Y_SCORES_VERSION','development')),installedSequence=installed_sequence(ROOT),
@@ -335,6 +339,28 @@ class Device:
     def preview(self):
         with self.lock: image=self.image.copy()
         output=BytesIO(); image.save(output,format='PNG'); return output.getvalue()
+
+    def overlay_key(self, create=False):
+        path = self.path.parent / 'overlay-key'
+        with self.lock:
+            if not path.exists():
+                if not create:
+                    return None
+                temporary = path.with_suffix('.tmp')
+                temporary.write_text(secrets.token_urlsafe(32), encoding='ascii')
+                temporary.chmod(0o600)
+                temporary.replace(path)
+            return path.read_text(encoding='ascii')
+
+    def friendly_overlay(self):
+        with self.lock:
+            if self.effective_settings()['mode'] != 'manual':
+                return {'active': False}
+            match = self.manual.view()
+            return dict(active=True, period=match['period'], clockSeconds=match['elapsed_seconds'],
+                        teams=[dict(name=team['name'], score=team['score'],
+                                    penalties=[seconds for _, seconds in team['penalties']])
+                               for team in match['teams']])
 
 class Auth:
     def __init__(self,pin_path):
@@ -406,12 +432,57 @@ class Handler(BaseHTTPRequestHandler):
             ready=self.server.device.frame_at and time.monotonic()-self.server.device.frame_at<3
             return self.send(200 if ready else 503,{'ready':bool(ready)})
         if route.path=='/': return self.send(200,(ROOT/'admin.html').read_bytes(),'text/html; charset=utf-8')
+        if route.path=='/assets/admin.css':
+            return self.send(200,(ROOT/'assets/admin.css').read_bytes(),'text/css; charset=utf-8')
+        if route.path in ('/assets/wifi-qr.js','/assets/admin-guide.js'):
+            return self.send(200,(ROOT/route.path[1:]).read_bytes(),'text/javascript; charset=utf-8')
         if route.path=='/admin.js': return self.send(200,(ROOT/'admin.js').read_bytes(),'text/javascript; charset=utf-8')
         if route.path=='/logo.png': return self.send(200,(ROOT/'assets/logo-white.png').read_bytes(),'image/png')
+        if route.path in ('/overlay', '/overlay.js'):
+            page = route.path == '/overlay'
+            return self.send(200, (ROOT / 'assets/overlay' / ('overlay.html' if page else 'overlay.js')).read_bytes(),
+                             'text/html; charset=utf-8' if page else 'text/javascript; charset=utf-8')
+        if route.path == '/api/overlay':
+            key = self.server.device.overlay_key()
+            supplied = self.headers.get('Authorization', '').encode('latin1')
+            if not key or not secrets.compare_digest(('Bearer ' + key).encode('ascii'), supplied):
+                return self.send(403, {'error': 'Invalid overlay link'})
+            return self.send(200, self.server.device.friendly_overlay())
         if not self.authorized(): return
         try:
+            if route.path == '/api/video':
+                return self.send(200, video_recorder.status(self.server.device.path.parent))
+            if route.path == '/api/prepared-roster':
+                roster = self.server.platform.roster.public()
+                manual = self.server.device.manual
+                if roster:
+                    with manual.lock:
+                        if manual.data.get('platformMatchId') == roster['matchId']:
+                            teams = manual.journal.bound_teams(manual.game_id)
+                            if teams:
+                                roster['teams'] = teams
+                return self.send(200, {'roster': roster})
+            if route.path == '/api/manual/games' or route.path.startswith('/api/manual/games/'):
+                query = parse_qs(route.query)
+                listing = route.path == '/api/manual/games'
+                key = 'before' if listing else 'after'
+                cursor = int(query.get(key, [2**63-1 if listing else 0])[0])
+                if not 0 <= cursor < 2**63:
+                    raise ValueError('Invalid history cursor')
+                journal = self.server.device.manual.journal
+                if listing:
+                    return self.send(200, journal.games(cursor))
+                game_id = str(UUID(route.path.removeprefix('/api/manual/games/')))
+                history = journal.events(game_id, cursor)
+                if history is None:
+                    return self.send(404, {'error': 'Unknown local game'})
+                return self.send(200, history)
+            if route.path == '/api/overlay-link':
+                return self.send(200, {'path': '/overlay#' + self.server.device.overlay_key(create=True)})
             if route.path=='/api/session': return self.send(200,{'csrfToken':self.server.auth.csrf(self.headers.get('Cookie'))})
             if route.path=='/api/setup': return self.send(200,dict(identity=self.server.identity.public(),platform=self.server.platform.public(),network=self.server.network.status(),access=self.server.access()))
+            if route.path=='/api/network/monitor': return self.send(200,network_diagnostics.monitor())
+            if route.path=='/api/network/scan-usb': return self.send(200,self.server.network.request('scan-usb'))
             if route.path=='/api/network/scan': return self.send(200,self.server.network.request('scan'))
             if route.path=='/api/status': return self.send(200,self.server.device.state())
             if route.path=='/api/preview.png': return self.send(200,self.server.device.preview(),'image/png')
@@ -447,6 +518,18 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.device.lock: self.server.device.update_reserved_until=0
                 return self.send(200,{'ok':True})
             if self.path not in ('/api/logout',): self.server.device.guard_update()
+            if self.path == '/api/video':
+                if 'test' in value:
+                    if not isinstance(value.get('settings'), dict):
+                        raise ValueError('Invalid video settings')
+                    return self.send(200, video_recorder.test_delivery(
+                        self.server.device.path.parent, value['settings'], value['test']))
+                with self.server.device.apply_lock:
+                    if 'settings' in value:
+                        if not isinstance(value['settings'], dict):
+                            raise ValueError('Invalid video settings')
+                        return self.send(200, video_recorder.save_settings(self.server.device.path.parent, value['settings']))
+                    return self.send(200, video_recorder.set_mode(self.server.device.path.parent, value.get('mode')))
             if self.path in {'/api/identity','/api/setup/complete','/api/platform/claim','/api/platform/cancel',
                              '/api/platform/enabled','/api/platform/recover','/api/config','/api/display-test','/api/manual','/api/network/connect','/api/network/confirm','/api/network/reopen'}:
                 try: self.server.network.request('authenticated-activity')
@@ -464,6 +547,13 @@ class Handler(BaseHTTPRequestHandler):
                 if value['enabled']: self.server.identity.update(platformEnabled=True)
                 else: self.server.platform.disable()
                 return self.send(200,self.server.platform.public())
+            if self.path=='/api/network/speed': return self.send(200,network_diagnostics.speed(value.get('interface')))
+            if self.path=='/api/network/sharing':
+                return self.send(200,self.network_mutation('sharing',enabled=value.get('enabled')))
+            if self.path=='/api/network/camera':
+                options = {'mode':value['mode']} if 'mode' in value else {'enabled':value.get('enabled')}
+                return self.send(200,self.network_mutation('camera',**options))
+            if self.path=='/api/network/usb': return self.send(200,self.network_mutation('usb',ssid=value.get('ssid'),password=value.get('password'),hidden=value.get('hidden',False)))
             if self.path=='/api/network/connect': return self.send(200,self.network_mutation('connect',ssid=value.get('ssid'),password=value.get('password'),hidden=value.get('hidden',False)))
             if self.path=='/api/network/confirm': return self.send(200,self.network_mutation('confirm'))
             if self.path=='/api/network/reopen': return self.send(200,self.network_mutation('reopen'))
@@ -472,6 +562,20 @@ class Handler(BaseHTTPRequestHandler):
             if self.path=='/api/manual':
                 with self.server.device.apply_lock:
                     self.server.device.guard_update()
+                    if value.get('action')=='startPrepared':
+                        take_control = value.get('takeControl') is True
+                        if not take_control and self.server.device.effective_settings()['mode']!='manual':
+                            raise ValueError('Select Manual before starting an assigned recording')
+                        roster=self.server.platform.roster
+                        with roster.lock:
+                            binding=roster.binding(value.get('matchId'))
+                            state = self.server.device.manual.command(
+                                dict(action='reset',revision=value.get('revision')),binding)
+                        # Only release the platform display after the assignment,
+                        # revision and current game have passed all checks.
+                        if take_control:
+                            self.server.device.apply({'mode':'manual'})
+                        return self.send(200,state)
                     if value.get('action') not in ('setup','reset') and self.server.device.settings()['mode']!='manual':
                         raise ValueError('Apply manual mode to the display before controlling the match')
                     return self.send(200,self.server.device.manual.command(value))
@@ -523,6 +627,8 @@ def main():
     server.network=Network()
     server.platform=Platform(server.identity,args.platform_url,device.stop,args.allow_http_platform,release_version(ROOT,os.environ.get('Y_SCORES_VERSION','development')),update_capable=update_status().get('enabled') is True)
     device.platform_available=server.platform.selection_available
+    server.platform.roster=PreparedRoster(args.config.parent/'prepared-roster.json',server.identity,server.platform.base)
+    server.platform.journal=device.manual.journal
     server.platform.update_capability_provider=lambda:update_status().get('enabled') is True
     device.remote_request=server.platform.request
     server.platform.telemetry_provider=device.telemetry
@@ -536,6 +642,7 @@ def main():
     def stop(*_): device.stop.set()
     signal.signal(signal.SIGINT,stop); signal.signal(signal.SIGTERM,stop)
     threading.Thread(target=server.serve_forever,daemon=True).start()
+    threading.Thread(target=video_recorder.publish_context,args=(server,),daemon=True).start()
     worker=threading.Thread(target=device.route,daemon=True); worker.start()
     platform_worker=threading.Thread(target=server.platform.run,daemon=True); platform_worker.start()
     setup_network={}; setup_network_lock=threading.Lock()

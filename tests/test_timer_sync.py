@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from live_state import project
 from live_scoreboard import Feed
 from manual_match import ManualMatch, SETTINGS
-import test_live_state
+from tests import test_live_state
 
 
 class LiveTimerSyncTests(unittest.TestCase):

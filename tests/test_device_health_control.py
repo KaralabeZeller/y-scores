@@ -114,8 +114,10 @@ class HealthControlTests(unittest.TestCase):
         restarted=Device(self.path/'config.json','https://example.test',ROOT/'fonts')
         self.assertIsNone(restarted.control.desired)
         self.assertFalse(restarted.control.authorized)
-        self.device.resume_platform()
-        self.assertFalse(self.device.manual.snapshot()['running'])
+        self.assertFalse(restarted.manual.snapshot()['running'])
+        restarted.platform_available=lambda:True
+        restarted.resume_platform()
+        self.assertFalse(restarted.control.value['localTakeover'])
     def test_brightness_does_not_take_control_or_replace_platform_selection(self):
         self.device.accept_control(self.desired(),True)
         self.device.apply(dict(brightness=.35,timezone='UTC'))
@@ -248,7 +250,7 @@ class HealthControlTests(unittest.TestCase):
         self.assertEqual(restarted.identity.snapshot()['credential'],original['credential'])
         self.assertEqual(restarted.identity.snapshot()['name'],original['name'])
     def test_scoped_remote_feed_reads_private_routes_without_anonymous_transport(self):
-        from test_live_state import ProjectionTests
+        from tests.test_live_state import ProjectionTests
         fixture=ProjectionTests(); fixture.setUp(); snapshot=fixture.snapshot
         snapshot['matchId']=MATCH
         transport=Mock(side_effect=[snapshot,dict(toRevision=snapshot['revision'],events=[])])

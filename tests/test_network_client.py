@@ -14,7 +14,13 @@ class NetworkClientTests(unittest.TestCase):
         payload = dict(available=True, state='CONNECTED', error='', confirmationRequired=False)
         self.assertEqual(self.response(payload), payload)
 
-    def test_nonempty_helper_error_reports_unavailable(self):
+    def test_rollback_warning_preserves_adapter_controls(self):
+        payload = dict(available=True, state='CONNECTED', confirmationRequired=False,
+                       links=dict(usb='wlan1', usbConnected=True),
+                       error='New network was not confirmed; previous connection restored')
+        self.assertEqual(self.response(payload), payload)
+
+    def test_error_without_snapshot_reports_unavailable(self):
         self.assertEqual(self.response(dict(error='Network helper unavailable')),
                          dict(available=False, state='UNAVAILABLE', error='Network helper unavailable'))
 
