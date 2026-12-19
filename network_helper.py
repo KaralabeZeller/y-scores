@@ -656,7 +656,7 @@ def main():
     while True:
         try: recovery.tick()
         except Exception:
-            with recovery.lock: recovery.error = 'Network helper could not recover Wi-Fi; use Ethernet'
+            with recovery.lock: recovery.error = 'Wi-Fi recovery failed. Check the Wi-Fi adapter and NetworkManager service.'
         recovery.wake.wait(5)
         recovery.wake.clear()
 

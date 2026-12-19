@@ -38,7 +38,12 @@ class Screens:
         except ValueError: return 'TBD'
     def setup_screen(self, identity, pin, hostname, network, port, page):
         image=Image.new('RGB',(192,64))
-        recovery=network.get('state')=='RECOVERY_HOTSPOT'
+        # With a USB adapter the built-in radio can host the only reachable
+        # network from first boot. Never show its key after onboarding.
+        links=network.get('links') or {}
+        setup_ap=(not identity['setupComplete'] and network.get('state')=='CAMERA_HOTSPOT'
+                  and not links.get('ethernet') and not links.get('usbConnected'))
+        recovery=network.get('state')=='RECOVERY_HOTSPOT' or setup_ap
         if recovery and page==0:
             self.text(image,network['recoverySsid'],96,0,center=True)
             password=network['recoveryPassword']

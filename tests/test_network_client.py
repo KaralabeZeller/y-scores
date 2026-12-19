@@ -10,6 +10,17 @@ class NetworkClientTests(unittest.TestCase):
             factory.return_value.__enter__.return_value.recv.return_value = json.dumps(payload).encode() + b'\n'
             return Network().status()
 
+    def test_unavailable_reports_actionable_reason_without_connection_advice(self):
+        for error,installed,reason in [(FileNotFoundError,False,'missing'),(FileNotFoundError,True,'offline'),
+                                       (PermissionError,True,'permissions'),(ConnectionRefusedError,True,'offline')]:
+            with self.subTest(reason=reason), patch('network_client.socket.AF_UNIX', 1, create=True), \
+                    patch('network_client.socket.socket') as factory, patch('network_client.Path.is_file',return_value=installed):
+                factory.return_value.__enter__.return_value.connect.side_effect=error
+                status=Network().status()
+                self.assertFalse(status['available'])
+                self.assertEqual(status['reason'],reason)
+                self.assertNotIn('Ethernet',status['error'])
+
     def test_connected_helper_with_empty_error_remains_available(self):
         payload = dict(available=True, state='CONNECTED', error='', confirmationRequired=False)
         self.assertEqual(self.response(payload), payload)

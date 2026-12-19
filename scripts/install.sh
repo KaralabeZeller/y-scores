@@ -37,16 +37,21 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-enable_network_helper=false
+enable_network_helper=auto
+repair_network=false
+wifi_country=''
 enable_updater=false
 trust_root=''
 while (( $# )); do
   case "$1" in
     --enable-network-helper) enable_network_helper=true; shift ;;
+    --without-network-helper) enable_network_helper=false; shift ;;
+    --repair-network) repair_network=true; shift ;;
+    --wifi-country) [[ $# -ge 2 && $2 =~ ^[A-Z]{2}$ ]] || exit 2; wifi_country=$2; shift 2 ;;
     --enable-updater) enable_updater=true; shift ;;
     --trust-root) [[ $# -ge 2 ]] || exit 2; trust_root=$(realpath -- "$2"); shift 2 ;;
     --migrate-from) [[ $# -ge 2 ]] || exit 2; migrate_from=$(realpath -- "$2"); shift 2 ;;
-    *) echo 'Usage: sudo bash scripts/install.sh [--enable-network-helper] [--migrate-from PATH] [--enable-updater --trust-root PATH]' >&2; exit 2 ;;
+    *) echo 'Usage: sudo bash scripts/install.sh [--wifi-country CC] [--enable-network-helper | --without-network-helper | --repair-network] [--migrate-from PATH] [--enable-updater --trust-root PATH]' >&2; exit 2 ;;
   esac
 done
 if [[ $enable_updater == true ]]; then
@@ -61,6 +66,97 @@ python3 -c 'import sys; assert sys.version_info >= (3, 13), "Python 3.13+ requir
 exec 9>/run/lock/y-scores-install.lock
 flock -n 9 || { echo 'Another y-scores install is running.' >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
+if [[ $repair_network == true ]]; then
+  [[ -L /opt/y-scores/current && -f /etc/y-scores.env && -z $migrate_from && $enable_updater == false && $enable_network_helper != false ]] || {
+    echo 'Use --repair-network alone with an existing installation and optional --wifi-country CC.' >&2; exit 2;
+  }
+  enable_network_helper=true
+elif systemctl is-enabled --quiet y-scores-network.service 2>/dev/null; then
+  # An application update must never silently disable an installed helper.
+  enable_network_helper=true
+elif [[ $enable_network_helper == auto ]]; then
+  if [[ -L /opt/y-scores/current && -z $wifi_country ]]; then
+    enable_network_helper=false
+    echo 'Keeping existing installation without Wi-Fi management. Use --repair-network to enable it.'
+  else
+    enable_network_helper=true
+  fi
+fi
+if [[ ! -e /etc/y-scores.env ]]; then
+  install -m 644 "$source_dir/scripts/y-scores.env.example" /etc/y-scores.env
+fi
+# This environment file is administrator-owned shell syntax as well as systemd syntax.
+set -a
+source /etc/y-scores.env
+set +a
+
+install_network() {
+  install -d -o root -g root -m 700 /var/lib/y-scores-network
+  install -d -m 755 /opt/y-scores/network-helper
+  for name in network_helper.py device_identity.py; do
+    install -m 644 "$source_dir/$name" /opt/y-scores/network-helper/
+  done
+  install -m 644 "$source_dir/scripts/y-scores-network.service" /etc/systemd/system/y-scores-network.service
+}
+
+start_network() {
+  systemctl enable y-scores-network.service
+  # Recovery initialization takes this same lock. Release only after activation
+  # has committed, with no pending rollback or privileged file changes.
+  flock -u 9
+  systemctl restart y-scores-network.service
+  for _ in {1..30}; do
+    if systemctl is-active --quiet y-scores-network.service &&
+       (cd /opt/y-scores/current && runuser -u yscores -- /usr/bin/python3 -B -c '
+from network_client import Network
+status = Network().status()
+raise SystemExit(0 if status.get("available") is True and status.get("state") else 1)
+'); then
+      echo 'Wi-Fi management is responding.'
+      return 0
+    fi
+    sleep 1
+  done
+  echo 'Wi-Fi service did not respond. Check sudo journalctl -u y-scores-network -n 40 and rerun scripts/install.sh --repair-network with sudo.' >&2
+  return 1
+}
+
+if [[ $enable_network_helper == true ]]; then
+  if ! command -v iw >/dev/null || ! command -v nft >/dev/null ||
+     ! command -v dnsmasq >/dev/null || ! command -v ip >/dev/null; then
+    apt-get update
+    apt-get install -y nftables iw dnsmasq-base iproute2
+  fi
+  command -v nmcli >/dev/null && command -v busctl >/dev/null && systemctl is-active --quiet NetworkManager || {
+    echo 'Wi-Fi setup requires active NetworkManager, nmcli and busctl.' >&2; exit 1;
+  }
+  radio=${Y_SCORES_WIFI_INTERFACE:-wlan0}
+  LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE device status | awk -F: -v radio="$radio" '
+    $1==radio && $2=="wifi" && $3!="unmanaged" {found=1} END {exit !found}' || {
+    echo "NetworkManager must manage $radio. Check nmcli device status." >&2; exit 1;
+  }
+  country=${Y_SCORES_WIFI_COUNTRY:-$wifi_country}
+  if [[ -z $country ]]; then
+    country=$(iw reg get | awk '/^global/{global=1; next} /^phy#/{global=0} global && /^country [A-Z][A-Z]:/{print substr($2,1,2); exit}')
+  fi
+  [[ $country =~ ^[A-Z]{2}$ ]] || {
+    echo 'Specify the Wi-Fi country of operation with --wifi-country CC (two uppercase letters).' >&2; exit 1;
+  }
+  if [[ -n $wifi_country && $wifi_country != "$country" ]]; then
+    echo 'Country differs from /etc/y-scores.env. Verify the configured country before continuing.' >&2; exit 1
+  fi
+  iw reg set "$country"
+  iw reg get | grep "country $country:" >/dev/null || { echo 'Wi-Fi country was not accepted.' >&2; exit 1; }
+  if [[ -z ${Y_SCORES_WIFI_COUNTRY:-} ]]; then
+    printf '\nY_SCORES_WIFI_COUNTRY=%s\n' "$country" >> /etc/y-scores.env
+  fi
+fi
+if [[ $repair_network == true ]]; then
+  install_network
+  systemctl daemon-reload
+  start_network
+  exit 0
+fi
 apt-get update
 apt-get install -y python3-venv python3-dev build-essential cmake pkg-config curl git avahi-daemon
 systemctl enable --now avahi-daemon.service
@@ -69,11 +165,6 @@ id yscores >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/
 usermod -a -G gpio yscores
 install -d -m 755 /opt/y-scores/releases
 install -d -o yscores -g yscores -m 700 /var/lib/y-scores
-if [[ $enable_network_helper == true ]]; then
-  command -v nmcli >/dev/null && command -v busctl >/dev/null && command -v nft >/dev/null && command -v iw >/dev/null || { echo 'Network recovery requires NetworkManager, busctl, nftables and iw.' >&2; exit 1; }
-  systemctl is-active --quiet NetworkManager || { echo 'NetworkManager must manage the Pi Wi-Fi before enabling recovery.' >&2; exit 1; }
-  install -d -o root -g root -m 700 /var/lib/y-scores-network
-fi
 # A fresh virtualenv is built before touching the running installation.
 release=/opt/y-scores/releases/$(date -u +%Y%m%dT%H%M%SZ)-$$
 install -d -m 755 "$release"
@@ -111,18 +202,6 @@ if [[ -n $migrate_from ]]; then
   done
 fi
 (cd "$release" && .venv/bin/python -c 'import json; from pathlib import Path; from device_model import validate_config; p=Path("/var/lib/y-scores/device-config.json"); validate_config(json.loads(p.read_text())) if p.exists() else None')
-if [[ ! -e /etc/y-scores.env ]]; then
-  install -m 644 "$source_dir/scripts/y-scores.env.example" /etc/y-scores.env
-fi
-# This environment file is administrator-owned shell syntax as well as systemd syntax.
-set -a
-source /etc/y-scores.env
-set +a
-if [[ $enable_network_helper == true ]]; then
-  [[ ${Y_SCORES_WIFI_COUNTRY:-} =~ ^[A-Z]{2}$ && ${Y_SCORES_WIFI_COUNTRY:-} != 00 ]] || { echo 'Set Y_SCORES_WIFI_COUNTRY to your regulatory country in /etc/y-scores.env first.' >&2; exit 1; }
-  iw reg set "$Y_SCORES_WIFI_COUNTRY"
-  iw reg get | grep -q "country $Y_SCORES_WIFI_COUNTRY:" || { echo 'Wi-Fi country was not accepted.' >&2; exit 1; }
-fi
 previous=''
 if [[ -L /opt/y-scores/current ]]; then
   previous=$(readlink -f /opt/y-scores/current)
@@ -147,15 +226,7 @@ rollback() {
 }
 trap rollback ERR
 install -m 644 "$source_dir/scripts/y-scores.service" /etc/systemd/system/y-scores.service
-if [[ $enable_network_helper == true ]]; then
-  install -m 644 "$source_dir/scripts/y-scores-network.service" /etc/systemd/system/y-scores-network.service
-fi
-# Root helpers are fixed bootstrap code, never imported from mutable releases.
-if [[ $enable_network_helper == true ]] || systemctl is-enabled --quiet y-scores-network.service 2>/dev/null; then
-  install -d -m 755 /opt/y-scores/network-helper
-  for name in network_helper.py device_identity.py; do install -m 644 "$source_dir/$name" /opt/y-scores/network-helper/; done
-  install -m 644 "$source_dir/scripts/y-scores-network.service" /etc/systemd/system/y-scores-network.service
-fi
+if [[ $enable_network_helper == true ]]; then install_network; fi
 if [[ $enable_updater == true ]]; then
   python3 -c 'import sys; assert sys.version_info[:2] == (3,13), "Remote updater requires Python 3.13"'
   grep -Eq '^VERSION_CODENAME="?trixie"?$' /etc/os-release || { echo 'Remote updater requires Raspberry Pi OS Trixie.' >&2; exit 1; }
@@ -207,16 +278,12 @@ done
 [[ $healthy == true ]]
 systemctl enable y-scores.service
 if [[ $enable_updater == true ]]; then systemctl enable --now y-scores-updater.service; fi
-if [[ $enable_network_helper == true ]]; then
-  systemctl enable y-scores-network.service
-  systemctl restart y-scores-network.service
-elif systemctl is-enabled --quiet y-scores-network.service 2>/dev/null; then
-  # Refresh the constrained helper after a compatible application upgrade.
-  systemctl restart y-scores-network.service
-fi
 if [[ $legacy_active == true ]]; then systemctl disable scoreboard-device.service; fi
 if [[ -n $previous && $previous != "$release" ]]; then ln -sfn "$previous" /opt/y-scores/previous; fi
 trap - ERR
+updater_switched=false
+updater_stopped=false
+if [[ $enable_network_helper == true ]]; then start_network; fi
 printf '\nY-Scores is ready: http://%s.local:%s/\nAdmin PIN: ' "$(hostname)" "${Y_SCORES_PORT:-8080}"
 cat /var/lib/y-scores/admin-pin.txt
 printf 'Settings, PIN and device identity preserved in /var/lib/y-scores.\n'

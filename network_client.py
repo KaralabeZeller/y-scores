@@ -1,6 +1,13 @@
 """Unprivileged bridge to the optional, separately installed network helper."""
 import json
 import socket
+from pathlib import Path
+
+
+class NetworkUnavailable(ValueError):
+    def __init__(self, reason):
+        super().__init__('Wi-Fi management is unavailable')
+        self.reason = reason
 
 
 class Network:
@@ -11,7 +18,13 @@ class Network:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(5)
             try: client.connect(self.path)
-            except OSError: raise ValueError('Network helper unavailable; use Ethernet or configure Wi-Fi on the Pi') from None
+            except FileNotFoundError:
+                installed = Path('/etc/systemd/system/y-scores-network.service').is_file()
+                raise NetworkUnavailable('offline' if installed else 'missing') from None
+            except PermissionError:
+                raise NetworkUnavailable('permissions') from None
+            except OSError:
+                raise NetworkUnavailable('offline') from None
             client.sendall(json.dumps(dict(action=action, **values)).encode() + b'\n')
             data = bytearray()
             while b'\n' not in data:
@@ -29,4 +42,6 @@ class Network:
             return response
     def status(self):
         try: return self.request('status')
+        except NetworkUnavailable as error:
+            return dict(available=False, state='UNAVAILABLE', reason=error.reason, error=str(error))
         except (ValueError, OSError) as error: return dict(available=False, state='UNAVAILABLE', error=str(error))

@@ -114,28 +114,13 @@ rollback below. A scoreboard rollback alone does not revert fixed helpers.
 The repository is private. A release bundle lets you install without putting a
 GitHub credential on the Pi.
 
-On your laptop with GitHub access:
+Transfer a trusted source archive containing the updated installer to the Pi
+and extract it, or use an authenticated checkout. From the project directory
+run the following command. Replace HU with the actual country of operation.
+Omit the flag if the OS already has the correct global Wi-Fi country.
 
 ```sh
-gh release download v0.1.0 --repo KaralabeZeller/y-scores --pattern 'y-scores-*.tar.gz'
-scp y-scores-v0.1.0.tar.gz YOUR_USER@YOUR_PI.local:~/
-```
-
-On the Pi:
-
-```sh
-mkdir -p ~/y-scores
-tar -xzf ~/y-scores-v0.1.0.tar.gz -C ~/y-scores --strip-components=1
-cd ~/y-scores
-sudo bash scripts/install.sh
-```
-
-Alternatively, authenticate Git on the Pi, clone this repo, and run the same command:
-
-```sh
-git clone https://github.com/KaralabeZeller/y-scores.git
-cd y-scores
-sudo bash scripts/install.sh
+sudo bash scripts/install.sh --wifi-country HU
 ```
 
 The installer builds and tests a new virtual environment, creates a dedicated
@@ -730,19 +715,44 @@ without secrets. HTTPS is required unless explicitly enabling local development
 with `Y_SCORES_ALLOW_HTTP_PLATFORM=1`. Configure the trusted API base in
 `Y_SCORES_PLATFORM_API`; credential-bearing requests never follow redirects.
 
-## Optional protected network recovery (Pi validation required)
+## First setup and Wi-Fi repair
 
-Ethernet and Wi-Fi provisioned using Raspberry Pi Imager work without the helper.
-The narrow root helper is opt-in and has not yet been validated on a physical Pi.
-Before enabling it, confirm NetworkManager manages `wlan0`, `nmcli`, `busctl`,
-`iw`, `ip` (iproute2) and `nft` are installed, the radio supports WPA AP mode, and checkpoint
-create/rollback work on your supported Pi OS. Set `Y_SCORES_WIFI_COUNTRY` to the
-actual two-letter country in the root-owned `/etc/y-scores.env`. The installer and
-helper verify that the regulatory setting was accepted before opening an AP.
+The standard installer enables Wi-Fi management on new installations. It
+needs package access, which can use Wi-Fi provisioned in Raspberry Pi Imager.
+It checks NetworkManager, the managed adapter and regulatory country. It
+preserves the country in `/etc/y-scores.env` and only appends it if unset.
+Use `--without-network-helper` for intentionally unmanaged new devices.
+Plain upgrades preserve existing enablement. Use `--enable-network-helper`
+to enable it during a full upgrade. Validate WPA hotspot and checkpoint
+rollback on the target hardware before shipping.
+
+1. Power on the provisioned scoreboard. If a saved network connects, use the
+   displayed address from that network and select **Continue to device**.
+2. With no connection, allow 90 seconds after the helper starts. Join the
+   displayed setup Wi-Fi and stay connected even if the phone reports no
+   internet. With a USB adapter the dedicated hotspot can start immediately.
+   The panels show its password during isolated first setup.
+3. Open the displayed address, enter the admin PIN and choose the adapter.
+   Use USB Wi-Fi to keep a dedicated built-in hotspot or **Home network**
+   to join using the built-in radio. Reconnect and confirm when prompted.
+
+### Repair an existing device
+
+If Wi-Fi settings are unavailable, continue onboarding over the current
+connection. An installer with Pi access can restore the service separately
+from the updated source directory. Run between events because the restart
+can interrupt Wi-Fi. Replace HU with the operating country or omit the flag
+if already configured. Missing packages require access to package repositories.
 
 ```sh
-sudo bash scripts/install.sh --enable-network-helper
+sudo bash scripts/install.sh --repair-network --wifi-country HU
 ```
+
+Repair keeps the installed app, saved profiles, PIN and identity. Update the
+app separately for new diagnostic messages. The installer checks the service
+socket as `yscores` after activation. If that check fails, the app stays
+installed and the installer reports failure. Check `nmcli device status` and
+`sudo journalctl -u y-scores-network -n 40` before retrying.
 
 Install the helper and UI together. Existing explicit Keep hotspot on/off
 settings migrate to **Hotspot only** and **Home network (no hotspot)** respectively.

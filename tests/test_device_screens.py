@@ -12,6 +12,18 @@ class SetupScreenTests(unittest.TestCase):
         self.renderer=Renderer(root/'fonts')
         self.screens=Screens(self.renderer,root/'assets/logo-white.png')
         self.network=dict(state='RECOVERY_HOTSPOT',recoverySsid='Y-Scores-Setup-ABCD',recoveryPassword='ACDEF-GHJKM')
+    def test_dedicated_hotspot_visible_only_for_isolated_first_setup(self):
+        for complete,links,visible in [(False,{},True),(True,{},False),
+                                       (False,{'usbConnected':True},False),(False,{'ethernet':True},False)]:
+            network=dict(self.network,state='CAMERA_HOTSPOT',links=links)
+            with self.subTest(complete=complete,links=links),patch.object(self.screens,'text',wraps=self.screens.text) as text:
+                for page in (0,1):
+                    self.screens.setup_screen(dict(setupComplete=complete),'123456','board',network,8080,page)
+                labels=[call.args[1] for call in text.call_args_list]
+                self.assertEqual('WI-FI PASSWORD' in labels,visible)
+                self.assertEqual('192.168.4.1:8080' in labels,visible)
+                self.assertEqual('ADMIN PIN 123456' in labels,not complete)
+
     def test_short_password_uses_double_size_bold_font_and_fits_the_panels(self):
         image=self.screens.setup_screen(dict(setupComplete=True),'123456','board',self.network,8080,0)
         tile=self.renderer.tile(self.network['recoveryPassword'],(235,235,235),big=True)
