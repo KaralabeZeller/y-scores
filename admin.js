@@ -146,6 +146,9 @@ Object.assign(uiCopy.en,{
   vCameraHelp:'This page sends credentials over HTTP. Use a trusted private network. Changing the camera or court starts a new session. Leave the URL blank to keep it.',
   vCourt:'Court ID',vInput:'Connection',vSource:'Camera or listener URL',vKeep:'Saved · leave blank to keep',
   vDelivery:'Footage delivery',vDeliveryHelp:'Send original video and match metadata for remote production. Local mode keeps queued files locally. A transfer in progress finishes at its original destination.',
+  vBoardName:'Scoreboard name',vInvite:'One-time invitation',vPair:'Pair with PC',vLocal:'Local address · tried first',vExternal:'Public IP or hostname',vPort:'TCP port',
+  vPairHelp:'On the PC, open Connect scoreboards and create an invitation. Paste the code here on a trusted network. After pairing, test the upload and save. No camera footage is sent during the test.',
+  vPairUpdate:'Start or update the video service on this Pi before enabling Companion delivery.',
   vProvider:'Storage',vExisting:'Existing rclone remote',vBucket:'Bucket and folder',vRemote:'Remote and folder',
   vKey:'Service account key (.json)',vLimit:'Speed limit (512K or 1M)',vSave:'Save video settings',
   vConfirm:'Send all queued footage to this destination?',vSaved:'Settings saved',vApplying:'Waiting for recorder to apply settings',
@@ -172,6 +175,9 @@ Object.assign(uiCopy.es,{
   vCameraHelp:'Esta página envía credenciales por HTTP. Usa una red privada de confianza. Cambiar la cámara o la cancha inicia otra sesión. Deja la URL vacía para conservarla.',
   vCourt:'ID de cancha',vInput:'Conexión',vSource:'URL de cámara o recepción',vKeep:'Guardado · deja en blanco para conservar',
   vDelivery:'Envío de vídeo',vDeliveryHelp:'Envía el vídeo original y los datos del partido para producción remota. El modo local conserva la cola localmente. La transferencia en curso termina en su destino original.',
+  vBoardName:'Nombre del marcador',vInvite:'Invitación de un solo uso',vPair:'Vincular al PC',vLocal:'Dirección local · primera opción',vExternal:'IP pública o dominio',vPort:'Puerto TCP',
+  vPairHelp:'En el PC abre Connect scoreboards y crea una invitación. Pega el código aquí en una red de confianza. Tras vincular, prueba la subida y guarda. La prueba no envía grabaciones.',
+  vPairUpdate:'Inicia o actualiza el servicio de vídeo en la Pi antes de activar Companion.',
   vProvider:'Almacenamiento',vExisting:'Destino rclone existente',vBucket:'Bucket y carpeta',vRemote:'Destino y carpeta',
   vKey:'Clave de cuenta de servicio (.json)',vLimit:'Límite de velocidad (512K o 1M)',vSave:'Guardar ajustes de vídeo',
   vConfirm:'¿Enviar toda la cola a este destino?',vSaved:'Ajustes guardados',vApplying:'Esperando que el grabador aplique los ajustes',
@@ -258,7 +264,34 @@ $('vUse').onclick=()=>{
   $('vSource').value=$('vPiUrl').textContent;
   $('vSource').focus();
 };
+let pairedDevice='', recorderSupportsPairing=false;
+function loadPeer(peer){
+  pairedDevice=peer?.device||'';
+  $('vLocal').value=peer?.local||'';
+  $('vExternal').value=peer?.external||'';
+  $('vPort').value=peer?.port||22822;
+  $('vPairFields').hidden=!pairedDevice;
+  $('vPairId').textContent=pairedDevice?'ID · '+pairedDevice.slice(-8):'';
+}
+function selectedPeer(){
+  return {device:pairedDevice,local:$('vLocal').value.trim(),external:$('vExternal').value.trim(),port:Number($('vPort').value)};
+}
+$('vPair').onclick=async()=>{
+  if(videoSaving||!videoConfig)return;
+  const config=videoConfig, feedback=$('vFeedback'), es=language==='es';
+  const code=$('vInvite').value.trim(),name=$('vBoardName').value.trim();
+  if(!code||!name){feedback.textContent=es?'Introduce el nombre y el código.':'Enter a scoreboard name and invitation code.';return}
+  videoSaving=true;$('vPair').disabled=true;feedback.textContent=setupCopy[language].vTesting;
+  try{
+    const peer=await api('/api/video',{pair:{code,name}});
+    if(config!==videoConfig)return;
+    $('vInvite').value='';loadPeer(peer);
+    feedback.textContent=es?'Vinculado. Prueba la subida y guarda para enviar los vídeos.':'Paired. Test upload, then save to start sending queued footage.';
+  }catch(e){feedback.textContent=e.message}
+  finally{videoSaving=false;$('vPair').disabled=false}
+};
 function resetVideo(){
+  loadPeer(null);recorderSupportsPairing=false;
   videoRequest++;
   videoConfig=null;
   listener=null;chosenIp='';renderListener();
@@ -272,19 +305,26 @@ function videoFields(){
   renderGuide();
   const c=setupCopy[language], provider=$('vProvider').value, cloud=provider==='gcs';
   const smb=provider==='smb';
+  const paired=provider==='companion';
+  $('vCompanion').hidden=!paired;
+  $('vPairUpdate').hidden=recorderSupportsPairing;
   $('vPC').hidden=!smb;
-  $('vProbeHint').hidden=$('vConnect').hidden=$('vUpload').hidden=provider==='local';
+  $('vProbeHint').hidden=paired||provider==='local';
+  $('vConnect').hidden=$('vUpload').hidden=provider==='local';
   $('vKeyRow').hidden=!cloud;
-  $('vLimitRow').hidden=$('vPathRow').hidden=provider==='local';
+  $('vLimitRow').hidden=provider==='local';
+  $('vPathRow').hidden=paired||provider==='local';
   $('vPathLabel').textContent=cloud?c.vBucket:smb?c.vShare:c.vRemote;
   $('vPath').placeholder=cloud?'bucket/court-1':smb?'Recordings/court-2':'archive:folder/court-1';
   $('vKeyHint').textContent=videoConfig?.hasKey?c.vKeep:'';
   renderListener();
   $('vSource').placeholder=videoConfig?.hasSource?c.vKeep:$('vInput').value==='push'?$('vPiUrl').textContent:'rtsp://192.168.10.20:554/stream1';
 }
-function loadVideoConfig(config){
+function loadVideoConfig(config,pending){
   videoConfig=config;
   $('vConfig').reset();
+  $('vBoardName').value=setupState?.identity?.name||config.court||'Y-Scores';
+  loadPeer(config.receiver?.device?config.receiver:pending);
   $('vCourt').value=config.court;
   $('vAll').checked=listener?.ip==='0.0.0.0'&&listener?.standard;
   $('vInput').value=config.listen?'push':'pull';
@@ -312,6 +352,7 @@ $('vConfig').onsubmit=async event=>{
   if(settings.listen&&$('vAll').checked&&!$('vAll').disabled)
     settings.source='rtmp://0.0.0.0:'+(listener?.port||1935)+'/live/court2';
   if(settings.provider==='smb')Object.assign(settings,{smbHost:$('vHost').value.trim(),smbUser:$('vUser').value.trim(),smbPassword:$('vPassword').value});
+  if(settings.provider==='companion')settings.receiver=selectedPeer();
   const file=$('vKey').files[0];
   if(settings.provider==='gcs'&&file){
     try{settings.key=JSON.parse(await file.text())}
@@ -324,14 +365,16 @@ $('vConfig').onsubmit=async event=>{
     const feedback=$('vFeedback');
     feedback.textContent=c.vTesting;
     try{
-      await api('/api/video',{test,settings});
-      feedback.textContent=test==='upload'?c.vUploaded:c.vChecked;
+      const result=await api('/api/video',{test,settings});
+      feedback.textContent=(test==='upload'?c.vUploaded:c.vChecked)+(result.host?' · '+result.host:'');
     }catch(error){feedback.textContent=error.message}
     finally{videoSaving=false}
     return;
   }
-  if(settings.provider!=='local'&&(settings.smbHost!==config.smbHost&&settings.provider==='smb'||settings.provider!==config.provider||settings.destination!==config.destination||settings.key)
-     &&!confirm(c.vConfirm+' '+(settings.smbHost?settings.smbHost+'/':'')+settings.destination))return;
+  if(settings.receiver&&!recorderSupportsPairing){$('vFeedback').textContent=c.vPairUpdate;return}
+  if(settings.receiver&&!pairedDevice){$('vFeedback').textContent=c.vPairHelp;return}
+  if(settings.provider!=='local'&&(settings.receiver&&JSON.stringify(settings.receiver)!==JSON.stringify(config.receiver)||settings.smbHost!==config.smbHost&&settings.provider==='smb'||settings.provider!==config.provider||settings.destination!==config.destination||settings.key)
+     &&!confirm(c.vConfirm+' '+(settings.receiver?[settings.receiver.local,settings.receiver.external].filter(Boolean).join(' / ')+':'+settings.receiver.port:(settings.smbHost?settings.smbHost+'/':'')+settings.destination)))return;
   refreshVideo({settings});
 };
 function videoSize(bytes){
@@ -358,7 +401,7 @@ function renderVideo(d){
   $('vVerified').textContent=(d.verified||0)+' '+c.vVerified;
   const phase=d.phase==='check'?c.vCheck:c.sendingVideo;
   $('vPhase').classList.toggle('warning',!!d.uploadError);
-  $('vPhase').textContent=d.uploadError?phase+' · '+c.retryVideo+' ('+Math.max(0,Math.ceil(d.retryAt-d.at))+' s)':
+  $('vPhase').textContent=d.uploadError?(d.deliveryError||phase)+' · '+c.retryVideo+' ('+Math.max(0,Math.ceil(d.retryAt-d.at))+' s)':
     d.uploading?phase:d.remote?c.readyVideo:c.localVideo;
   const bar=$('vProgress'), details=[];
   bar.hidden=!d.uploading;
@@ -386,7 +429,8 @@ async function refreshVideo(body){
     renderGuide();
     listener=data.listener;
     if(body?.settings)chosenIp='';
-    if(data.settings&&(!videoConfig||body?.settings))loadVideoConfig(data.settings);
+    recorderSupportsPairing=!!(data.online&&data.companionReady);
+    if(data.settings&&(!videoConfig||body?.settings))loadVideoConfig(data.settings,data.pendingReceiver);
     videoFields();
     if(body?.settings)feedback.textContent=c.vSaved;
     if(data.settings&&data.settings.revision!==data.active?.revision&&data.settings.revision)$('vFeedback').textContent=c.vApplying;

@@ -1,4 +1,5 @@
 """Optional single-camera recorder. Only small JSON messages cross into the admin."""
+import companion
 import csv
 from urllib.parse import urlsplit
 import json
@@ -46,8 +47,28 @@ def settings(state):
 
 def public_settings(config):
     return dict({k: config[k] for k in ('court', 'limit', 'listen', 'provider', 'destination', 'revision')},
+                receiver=companion.public(config.get("receiver")),
                 smbHost=config.get('smbHost', ''), smbUser=config.get('smbUser', ''),
                 hasSource=bool(config['source']), hasKey=bool(config.get('key')))
+
+
+def pair_receiver(state, data):
+    if not isinstance(data, dict):
+        raise ValueError('Enter an invitation and device name.')
+    peer = companion.pair(data.get('code'),data.get('name'))
+    # Do not switch an active upload queue until the operator explicitly saves.
+    write_json(state/'companion-pending.json', peer)
+    return companion.public(peer)
+
+
+def receiver_settings(state,data,saved):
+    selected = data.get('receiver')
+    if not isinstance(selected,dict):
+        raise ValueError('Pair this scoreboard with a Companion first.')
+    for peer in (saved.get('receiver'),read_json(state/'companion-pending.json')):
+        if peer and peer['device']==selected.get('device'):
+            return peer | companion.addresses(selected.get('local'),selected.get('external'),selected.get('port'))
+    raise ValueError('Pair this scoreboard with a Companion first.')
 
 
 def validate_settings(state, data):
@@ -81,7 +102,13 @@ def validate_settings(state, data):
         raise ValueError('Use a court ID up to 64 characters and a bandwidth such as 512K or 1M')
     provider = config['provider']
     dest = config['destination']
-    if provider == 'local':
+    if saved.get('receiver'):
+        config['receiver'] = saved['receiver']
+    if provider == 'companion':
+        config['receiver'] = receiver_settings(state,data,saved)
+        # Older recorder versions must never interpret this as an rclone path.
+        config['destination'] = ''
+    elif provider == 'local':
         config['destination'] = ''
     elif provider == 'smb':
         host, user = data.get('smbHost'), data.get('smbUser')
@@ -159,6 +186,7 @@ def status(state):
     if 'source' not in read_json(state / 'video-settings.json') and active.get('hasSource'):
         config['hasSource'] = True
     result['settings'] = config if config['revision'] else active or config
+    result['pendingReceiver'] = companion.public(read_json(state/'companion-pending.json'))
     result['mode'] = read_json(state / 'video-mode.json').get('mode', 'off')
     return result
 
@@ -367,6 +395,8 @@ def transfer(folder, remote, limit, report=None, env=None):
 
 
 def upload_target(config):
+    if config['provider'] == 'companion':
+        return 'Y-Scores Companion', None
     if config['provider'] == 'smb':
         env = dict(os.environ, RCLONE_CONFIG_YSWINDOWS_TYPE='smb',
                    RCLONE_CONFIG_YSWINDOWS_HOST=config['smbHost'],
@@ -381,6 +411,11 @@ def upload_target(config):
 
 
 def test_delivery(state, data, action):
+    if data.get('provider')=='companion' and action in ('connect','upload'):
+        peer = receiver_settings(state,data,settings(state))
+        if action=='upload':
+            return companion.request(peer,'probe',os.urandom(256))
+        return companion.request(peer,'check')
     config = validate_settings(state, data)
     remote, env = upload_target(config)
     if not remote or action not in ('connect', 'upload'):
@@ -424,10 +459,14 @@ def uploads(root, stop, report):
             report.update(uploading=True, segment=folder.stem, uploadError=False, retryAt=None,
                           target=config['destination'])
             try:
-                transfer(folder, remote, config['limit'], report, env)
+                if config['provider']=='companion':
+                    companion.request(config['receiver'],'part',folder=folder,limit=config['limit'],report=report)
+                    folder.rename(folder.with_suffix('.verified'))
+                else:
+                    transfer(folder, remote, config['limit'], report, env)
                 report.update(lastVerified=time.time())
-            except (OSError, subprocess.SubprocessError):
-                report.update(uploadError=True, uploading=False, retryAt=time.time() + 30)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                report.update(deliveryError=str(exc) if isinstance(exc,ValueError) else '',uploadError=True, uploading=False, retryAt=time.time() + 30)
                 next_folder = pending.index(folder) + 1
                 for _ in range(30):
                     if stop.wait(1) or settings(STATE)['revision'] != config['revision']:
@@ -518,7 +557,7 @@ def main():
                 state = 'unconfigured'
             if run:
                 state = 'recording' if capture and capture.last_bytes else 'waiting'
-            write_json(RUNTIME / 'video-status.json', dict(report, at=time.time(), state=state, free=free,
+            write_json(RUNTIME / 'video-status.json', dict(report, at=time.time(), state=state, free=free, companionReady=True,
                        systemDisk=DISK == SYSTEM_DISK, reserve=reserve, active=active, total=usage.total, match=context.get('matchId') or context.get('localGameId'),
                        startedAt=capture.metadata.get('firstDataAt') if capture else None,
                        captured=capture.last_bytes if capture else 0, segments=capture.segments if capture else 0,

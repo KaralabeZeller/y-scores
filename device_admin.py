@@ -519,6 +519,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200,{'ok':True})
             if self.path not in ('/api/logout',): self.server.device.guard_update()
             if self.path == '/api/video':
+                if 'pair' in value:
+                    with self.server.device.apply_lock:
+                        return self.send(200,video_recorder.pair_receiver(self.server.device.path.parent,value['pair']))
                 if 'test' in value:
                     if not isinstance(value.get('settings'), dict):
                         raise ValueError('Invalid video settings')

@@ -1,13 +1,30 @@
 # Y-Scores recording receiver
 
-One Docker Compose project runs an SFTP inbox and an FFmpeg worker. The
+One Docker Compose project runs a paired upload service, a legacy SFTP inbox and an FFmpeg worker. The
 dashboard at http://127.0.0.1:8787 is local to the Docker host. Use a Linux
 container engine, including Docker Desktop on Windows. The Pi needs the video
 service and rclone. The receiver has no dependency on the Windows host software.
 
 [Complete video setup, workflow diagrams and troubleshooting](../docs/video-streaming-and-upload.md)
 
-## Install
+## Pair through the dashboard
+
+For a new PC, set the PC LAN address and output folders as in step 3 below.
+Start with `docker compose up -d --build`. Existing installations keep their
+volumes and SFTP keys. Keep the hostkeys volume backed up privately. It stores
+the Companion identity and paired device registry. The original paired segments
+live under `RECORDINGS_DIR/paired`, outside the legacy SFTP jail.
+
+Open [Connect scoreboards](http://127.0.0.1:8787/) and create an invitation.
+Include the public IP or DNS name for away venues. The optional lookup asks
+permission before contacting ipify. Share each code privately. Only the newest
+invitation works, once, for ten minutes. Restarting cancels outstanding invitations.
+On the Pi select **Video → Footage delivery → Y-Scores Companion** and paste
+the code. Pair, test, then save. No SSH keys or rclone configuration are needed
+for this method. Revoke a device from the same PC dashboard. Existing SFTP
+authorizations remain independent and need separate removal if retiring a Pi.
+
+## Legacy SFTP installation
 
 1. On the Pi generate a dedicated key once. Keep the private key on the Pi.
 

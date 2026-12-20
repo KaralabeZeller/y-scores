@@ -19,6 +19,7 @@ apt-get update
 apt-get install -y ffmpeg rclone
 install -d -o yscores -g yscores -m 700 /var/lib/y-scores-video "$disk/recordings"
 install -d -m 755 /opt/y-scores/video
+install -m 644 companion.py /opt/y-scores/video/companion.py
 install -m 644 video_recorder.py /opt/y-scores/video/video_recorder.py
 sed "s|/mnt/y-scores-video|$disk|g" scripts/y-scores-video.service > /etc/systemd/system/y-scores-video.service
 systemctl daemon-reload

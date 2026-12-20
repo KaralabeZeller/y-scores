@@ -11,8 +11,8 @@ flowchart TD
     C["Camera or OBS"] -->|"RTMP push or RTSP / RTMP pull"| P["Pi 5 · FFmpeg"]
     P --> D["Local disk · closed TS parts and metadata"]
     D --> Q["Upload queue"]
-    Q -->|"SFTP · TCP 22822"| I["Companion inbox"]
-    I -->|"Read back and verify"| Q
+    Q -->|"Companion TLS or SFTP · TCP 22822"| I["Companion inbox"]
+    I -->|"Verify recording bytes"| Q
     I --> V["Check identity, sequence and length"]
     V -->|"Immediate mode"| T["Growing TS snapshot"]
     V -->|"After idle timeout"| M["FFmpeg · finished MP4"]
@@ -76,7 +76,41 @@ Check the chosen disk. The SSD uses `/mnt/y-scores-video/recordings` and a 2 GiB
 
 Install Docker with Compose v2 and Linux containers. On Windows, start Docker Desktop. In a terminal, open the repository's `receiver` folder. The SFTP inbox and assembler run together. No separate Windows FFmpeg installation is required for Docker.
 
-### Pair the Pi and the receiver
+### Pair from the two admin screens
+
+Install or rebuild the PC receiver using the drive and port settings below.
+For native pairing skip the legacy SSH key and rclone steps. Each Pi needs
+the updated app **and** video service. When upgrading the service, run
+the original install-video.sh command from the new source with the same
+storage option, between recordings.
+
+1. On the PC open [Recordings](http://127.0.0.1:8787/) → **Connect scoreboards**.
+   The local address and port come from Docker. Leave the external field blank
+   on a LAN. For away games enter a public IPv4 or hostname. Detection is
+   optional and sends a request to ipify after confirmation. Check the router
+   WAN address and ensure your provider allows inbound connections.
+2. Keep the dashboard and camera ports private. For direct remote delivery,
+   forward only the selected upload TCP port (default 22822) to the same port
+   on the PC and allow it through the PC firewall. Both paired TLS and legacy
+   SFTP listen on this port. Keep the PC awake. Test from another network.
+3. Create a one-time invitation. Copy the code, or scan the QR as text.
+   On the Pi over a trusted network open **Video → Footage delivery**,
+   select **Y-Scores Companion**, name the scoreboard and paste the code.
+   Press **Pair with PC**. The invitation expires after ten minutes or one use.
+   The Pi checks the receiver certificate before transmitting credentials.
+4. Test connection and upload. The returned host shows the route used.
+   The Pi tries the local address first, then the external address on a
+   connection or identity failure. The probe verifies a small temporary file.
+   Save to direct all pending footage to this receiver. Pairing alone leaves
+   the current destination unchanged. When the WAN address changes, edit the
+   external field on the Pi and retest. Use dynamic DNS for changing addresses.
+5. The PC stores originals under `paired`. Each scoreboard gets separate
+   recording identities. The PC reads the saved part and returns its SHA-256
+   digest for verification. The Pi retries interrupted uploads from the part
+   boundary. Use **Revoke** on the PC to block new uploads from one device.
+   Previously authorized SFTP access is independent.
+
+### Optional legacy SFTP pairing
 
 On the Pi, use the existing dedicated key if present. Generate it only once. Copy only the single public line ending in the key comment, never the private file.
 
@@ -118,7 +152,7 @@ docker compose exec -T receiver cat /keys/host_ed25519.pub
 
 Allow inbound TCP 22822 from the Pi's uplink on the PC firewall. Without `RECEIVER_BIND` the SFTP service listens on loopback only. The dashboard always binds to loopback. From the PC, open [the companion](http://127.0.0.1:8787/) and check **Receiver online**.
 
-### Pin the receiving computer on the Pi
+### Legacy SFTP only — pin the receiving computer on the Pi
 
 Use the exact host public key printed by Docker. On the Pi, use `sudoedit /var/lib/y-scores-video/receiver_known_hosts` to add the matching line, replacing the example address, port and key.
 
@@ -216,8 +250,8 @@ Use H.264 video and AAC audio where available. Enable reconnect on the publisher
 
 ## 6. Enable delivery and start recording
 
-1. Under **Video → Footage delivery**, choose **Existing rclone remote** and enter `ysreceiver:/incoming`. Set a limit such as `1M`. Start with **Local storage only** instead if you need to test capture without sending existing footage.
-2. Run **Test connection**, then **Test upload**. The second test leaves a small probe file. Neither sends queued recordings. **Save video settings** can send the entire pending queue to the selected destination. Check the destination before confirming.
+1. Under **Video → Footage delivery**, choose **Y-Scores Companion** for a paired PC. For legacy SFTP choose **Existing rclone remote** and enter `ysreceiver:/incoming`. Set a limit such as `1M`. Start with **Local storage only** instead if you need to test capture without sending existing footage.
+2. Run **Test connection**, then **Test upload**. Only the legacy upload test leaves a probe file. Neither sends queued recordings. **Save video settings** can send the entire pending queue to the selected destination. Check the destination before confirming.
 3. For the first test choose **Continuous** and **Apply mode**. For RTMP push, wait for the listener before starting the camera. For pull, the source must already be reachable.
 4. Start publishing. Check **Recording**, increasing bytes and then a completed part. Parts target 60 seconds and close at video keyframes. Do not expect a downloadable recording in the first few seconds.
 5. For normal events select **Automatic** to follow a selected match or started manual game, including breaks. **Off** stops capture. Pending transfers can continue.
@@ -234,8 +268,8 @@ sequenceDiagram
         P->>P: Save video and metadata
         P->>R: Upload immutable part
         R->>R: Append complete sequence
-        P->>R: Request read-back
-        R-->>P: Return bytes for verification
+        R->>R: Read stored part
+        R-->>P: Return digest or legacy read-back
         P->>P: Mark verified
     end
     C->>P: End stream

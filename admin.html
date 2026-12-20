@@ -195,9 +195,24 @@
             <div class="vFields">
               <label><span data-i18n="vProvider"></span><select id="vProvider">
                 <option value="local" data-i18n="localVideo"></option>
+                <option value="companion">Y-Scores Companion</option>
                 <option value="gcs">Google Cloud Storage</option>
                 <option value="smb" data-i18n="vWindows"></option><option value="existing" data-i18n="vExisting"></option>
               </select></label>
+              <div id="vCompanion" style="grid-column:1/-1" hidden>
+                <p class="hint" data-i18n="vPairHelp"></p>
+                <p id="vPairUpdate" class="warning" data-i18n="vPairUpdate" hidden></p>
+                <div class="vFields">
+                  <label><span data-i18n="vBoardName"></span><input id="vBoardName" maxlength="64" autocomplete="off"></label>
+                  <label><span data-i18n="vInvite"></span><input id="vInvite" type="password" maxlength="1204" autocomplete="new-password" placeholder="YS1.…"></label>
+                </div>
+                <div class="actions"><button type="button" class="secondary" id="vPair" data-i18n="vPair"></button> <small id="vPairId"></small></div>
+                <div class="vFields" id="vPairFields" hidden>
+                  <label><span data-i18n="vLocal"></span><input id="vLocal" maxlength="253"></label>
+                  <label><span data-i18n="vExternal"></span><input id="vExternal" maxlength="253"></label>
+                  <label><span data-i18n="vPort"></span><input id="vPort" type="text" inputmode="numeric" maxlength="5"></label>
+                </div>
+              </div>
               <div class="vFields" id="vPC" hidden>
                 <label><span data-i18n="vHost"></span><input id="vHost" placeholder="192.168.0.95"></label>
                 <label><span data-i18n="vUser"></span><input id="vUser" autocomplete="off"></label>

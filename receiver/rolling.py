@@ -90,7 +90,10 @@ class Rolling:
         return path
 
     def source(self, session, index):
-        return self.inbox / f'{session}-{index:08d}' / 'video.ts'
+        name = f'{session}-{index:08d}'
+        if getattr(self,'paired',None) and (self.paired/name).is_dir():
+            return self.paired/name/'video.ts'
+        return self.inbox/name/'video.ts'
 
     def import_existing(self, session):
         output = self.settings.library / (session+'.mp4')
@@ -146,6 +149,8 @@ class Rolling:
         court = meta.get('courtId')
         match = context.get('matchId') or context.get('localGameId')
         key = [court, match] if court and options['reconnect'] else [None, session]
+        if meta.get('companionDevice'):
+            key.append(meta['companionDevice'])
         rec = next((r for r in self.records.values() if not r['closed'] and
                     (r['parts'][-1][0] == session or
                      (index == 0 and r['key'] == key and r['parts'][-1][0][:16] <= session[:16]))), None)

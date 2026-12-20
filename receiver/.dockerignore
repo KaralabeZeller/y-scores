@@ -1,5 +1,7 @@
 *
 !Dockerfile
+!haproxy.cfg
+!pairing.py
 !sshd_config
 !receiver.py
 !rolling.py

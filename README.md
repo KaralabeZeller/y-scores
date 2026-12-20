@@ -524,7 +524,12 @@ Video is off by default. Allow about 3.6 GB/hour at 8 Mbit/s.
 
 ### Docker receiver on a local PC
 
-The [Docker receiver](receiver/README.md) accepts SFTP uploads from rclone.
+The [Docker receiver](receiver/README.md) accepts paired uploads and existing SFTP uploads.
+On the PC open **Connect scoreboards**. Create a one-time invitation per Pi.
+In **Video → Footage delivery** choose **Y-Scores Companion**, enter the
+invitation, test the upload and save. This requires both the updated Pi
+admin and video service. A scoreboard-only upgrade leaves the separate
+recorder unchanged.
 Its dashboard controls preview assembly, reconnect handling, the idle cutoff
 (default five minutes) and output subfolders. See the [complete setup guide](docs/video-streaming-and-upload.md)
 for camera settings, storage paths, diagrams, testing and migration. The Pi
@@ -542,7 +547,7 @@ gaps. Recovered partial files have `interrupted=true` and need review.
 
 The worker retries failed segments after 30 seconds and rescans the queue
 on restart. Each remote directory uses the segment name without the suffix.
-Immutable copy followed by a full read-back check marks the local directory
+For rclone, immutable copy followed by a full read-back check marks the local directory
 `.verified`. This consumes download bandwidth as well as upload bandwidth.
 `VIDEO_BWLIMIT=1M` limits rclone to 1 MiB/s. Allow for both passes or
 expect a backlog. A failed transfer can restart from the segment boundary.

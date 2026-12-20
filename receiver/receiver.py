@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import pairing
+PAIRED = Path("/paired")
 from rolling import Rolling, Settings
 import subprocess
 import threading
@@ -169,9 +171,10 @@ class Assembler:
 def scan():
     global rows, updated
     assembler = Rolling(settings, INBOX, inspect_one, stitch)
+    assembler.paired = PAIRED
     while True:
         try:
-            rows = assembler.scan(inventory(INBOX))
+            rows = assembler.scan(inventory(INBOX) | inventory(PAIRED))
             updated = time.time()
         except OSError as exc:
             print('Receiver storage unavailable', exc, flush=True)
@@ -184,8 +187,10 @@ class Dashboard(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        if self.path != '/api/settings':
+        if self.path not in ('/api/settings','/api/invite','/api/revoke'):
             return self.send_error(404)
+        if self.headers.get('Host','').split(':')[0] not in ('localhost','127.0.0.1'):
+            return self.send_error(403)
         if (self.headers.get('X-Receiver') != 'dashboard' or
                 self.headers.get_content_type() != 'application/json' or
                 self.headers.get('Sec-Fetch-Site', 'same-origin') != 'same-origin'):
@@ -194,13 +199,33 @@ class Dashboard(BaseHTTPRequestHandler):
             size = int(self.headers.get('Content-Length', 0))
             if not 0 < size <= 4096:
                 return self.send_error(400)
-            settings.save(json.loads(self.rfile.read(size)))
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data,dict):
+                return self.send_error(400)
+            if self.path == '/api/invite':
+                try:
+                    body = json.dumps(registry.invite(data.get('external',''))).encode()
+                except ValueError as exc:
+                    return self.send_error(400,str(exc))
+                self.send_response(200)
+                self.send_header('Cache-Control','no-store')
+                self.send_header('Content-Type','application/json')
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == '/api/revoke':
+                registry.revoke(data.get('device'))
+            else:
+                settings.save(data)
         except (ValueError, OSError):
             return self.send_error(400, 'Check the timeout and writable relative folders')
         self.send_response(204)
         self.end_headers()
 
     def do_GET(self):
+        if self.headers.get('Host','').split(':')[0] not in ('localhost','127.0.0.1'):
+            return self.send_error(403)
         if self.path == '/':
             body = Path('dashboard.html').read_bytes()
             mime = 'text/html; charset=utf-8'
@@ -208,7 +233,7 @@ class Dashboard(BaseHTTPRequestHandler):
             if not worker.is_alive() or sshd.poll() is not None:
                 return self.send_error(503)
             body = json.dumps(dict(sessions=sorted(rows.values(),key=lambda x:x['session'],reverse=True),
-                                   free=shutil.disk_usage(LIBRARY).free, updated=updated, settings=settings.value,
+                                   connection=registry.summary(), free=shutil.disk_usage(LIBRARY).free, updated=updated, settings=settings.value,
                                    roots=dict(live=os.getenv('LIVE_ROOT','/growing'),
                                               final=os.getenv('FINAL_ROOT','/library')))).encode()
             mime = 'application/json'
@@ -253,11 +278,13 @@ if __name__ == '__main__':
     os.setgroups([])
     os.setgid(10002)
     os.setuid(10002)
+    registry = pairing.serve(Path('/keys/companion'), PAIRED)
+    proxy = subprocess.Popen(['haproxy','-db','-f','/app/haproxy.cfg'])
     settings = Settings(LIBRARY, Path("/growing"))
     worker = threading.Thread(target=scan, daemon=True)
     worker.start()
     server = ThreadingHTTPServer(('0.0.0.0',8080), Dashboard)
     server.timeout = 2
-    while sshd.poll() is None and worker.is_alive():
+    while sshd.poll() is None and proxy.poll() is None and worker.is_alive():
         server.handle_request()
     raise SystemExit('Receiver service stopped')
