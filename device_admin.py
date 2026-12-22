@@ -12,6 +12,7 @@ import secrets
 import signal
 import socket
 import threading
+import tempfile
 import time
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
@@ -364,18 +365,40 @@ class Device:
 
 class Auth:
     def __init__(self,pin_path):
+        self.pin_path=pin_path
         if not pin_path.exists():
             pin_path.write_text(str(secrets.randbelow(900000)+100000)+'\n')
             pin_path.chmod(0o600)
         self.pin=pin_path.read_text().strip(); self.sessions={}; self.csrf_tokens={}; self.attempts={}; self.lock=threading.Lock()
+    def _check_pin(self,pin,address,now):
+        count,start=self.attempts.get(address,(0,now))
+        if now-start>60: count,start=0,now
+        if count>=5: raise ValueError('Too many attempts. Try again in a minute.')
+        if not isinstance(pin,str) or not pin.isascii() or not secrets.compare_digest(pin,self.pin):
+            self.attempts[address]=(count+1,start)
+            raise ValueError('Incorrect PIN')
+        self.attempts.pop(address,None)
+
+    def change_pin(self,current,new,address):
+        with self.lock:
+            self._check_pin(current,address,time.monotonic())
+            if not isinstance(new,str) or len(new)!=6 or not new.isascii() or not new.isdigit() or new==current:
+                raise ValueError('Choose a different six-digit PIN')
+            with tempfile.NamedTemporaryFile(dir=self.pin_path.parent,delete=False) as out:
+                temp=Path(out.name)
+            try:
+                temp.write_text(new+'\n',encoding='ascii')
+                temp.replace(self.pin_path)
+            finally:
+                temp.unlink(missing_ok=True)
+            self.pin=new
+            self.sessions.clear()
+            self.csrf_tokens.clear()
+
     def login(self,pin,address):
         with self.lock:
-            now=time.monotonic(); count,start=self.attempts.get(address,(0,now))
-            if now-start>60: count,start=0,now
-            if count>=5: raise ValueError('Too many attempts. Try again in a minute.')
-            if not isinstance(pin,str) or not secrets.compare_digest(pin,self.pin):
-                self.attempts[address]=(count+1,start); raise ValueError('Incorrect PIN')
-            self.attempts.pop(address,None)
+            now=time.monotonic()
+            self._check_pin(pin,address,now)
             self.sessions={k:v for k,v in self.sessions.items() if v>now}
             token=secrets.token_urlsafe(32); self.sessions[token]=now+43200
             self.csrf_tokens={k:v for k,v in self.csrf_tokens.items() if k in self.sessions}
@@ -518,6 +541,16 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.device.lock: self.server.device.update_reserved_until=0
                 return self.send(200,{'ok':True})
             if self.path not in ('/api/logout',): self.server.device.guard_update()
+            if self.path=='/api/admin-pin':
+                self.server.auth.change_pin(value.get('current'),value.get('new'),self.client_address[0])
+                return self.send(200,{'ok':True},cookie='session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0')
+            if self.path=='/api/video/source':
+                config=video_recorder.settings(self.server.device.path.parent)
+                if value.get('revision')!=config['revision']:
+                    raise ValueError('Settings changed. Reload before viewing.')
+                if not config['source']:
+                    raise ValueError('Camera URL is managed by the recorder service')
+                return self.send(200,{'source':config['source']})
             if self.path == '/api/video':
                 if 'pair' in value:
                     with self.server.device.apply_lock:

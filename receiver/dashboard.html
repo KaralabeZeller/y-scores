@@ -20,6 +20,26 @@ input:not([type=checkbox]){width:100%;background:#111315;padding:9px;border:1px 
 button{background:#a7d6ff;color:#102031;border:0;border-radius:8px;font-weight:650;padding:9px 16px;cursor:pointer}
 .wide{grid-column:1/-1}output{margin-left:10px}article div{flex:1 1 270px}article span{color:#a7e5cd}
 #connection{margin-bottom:14px}#invitation:not([hidden]){display:flex;align-items:center;gap:22px;flex-wrap:wrap;border-top:1px solid #34383c;padding-top:20px}#invitation div{flex:1 1 270px;min-width:0}#qr{border-radius:8px;image-rendering:pixelated}.alt{background:#293847;color:#cae2fc}button:disabled{opacity:.55}#devices article{padding:10px 16px;background:#111315}
+#transfers article{border-color:#376256;background:#152722}
+#transfers progress{display:block;width:100%;height:10px;margin-top:10px;accent-color:#69d7ae}
+.tools,.buttons,.tabs,.links{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tools{margin:22px 0 12px}.tools input{flex:1 1 200px;min-width:0}.tools select,dialog input{background:#111315;border:1px solid #444d54;color:inherit;padding:10px;border-radius:8px;font:inherit}
+.tabs{margin-bottom:18px}.tabs button,.buttons button,.links a{font-size:14px;padding:9px 13px}
+.tabs button{background:transparent;color:#bec6ce}.tabs button[aria-pressed=true]{color:#bee2ff;background:#213a50}
+#sessions article{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;padding:20px 22px}
+#sessions h2,dialog h2{margin:0;font-size:18px;letter-spacing:-.02em;overflow-wrap:anywhere}
+.meta{font-size:13px;color:#aab5bf;margin:5px 0 0}.badge{display:inline-block;font-size:12px;padding:4px 10px;border-radius:20px;color:#a4e7ca;background:#17372e;font-weight:650}
+.badge.warn{color:#ffd198;background:#402f1d}.badge.neutral{color:#bfdafa;background:#223447}
+.stats{display:flex;gap:14px;flex-wrap:wrap;font-size:14px;margin-top:12px;color:#cad3db;font-variant-numeric:tabular-nums}
+.stats>div{flex:none}.stats strong{color:#fff}.warning,#issue{color:#ffca88}.links{justify-content:flex-end;max-width:330px}
+#sessions details{border:none;background:none;padding:0;margin-top:10px;font-size:13px;overflow-wrap:anywhere}
+#sessions summary{color:#9fc6e5;font-weight:500}.empty{text-align:center;padding:36px;border:1px dashed #46515b;border-radius:14px}
+dialog{background:#191d21;color:inherit;border:1px solid #424952;border-radius:16px;padding:24px;width:min(510px,94vw);overflow-wrap:anywhere}
+dialog::backdrop{background:#000a}dialog form{display:flex;flex-direction:column;gap:12px}dialog p{margin:6px 0}
+dialog label{display:grid;gap:6px}dialog .buttons{justify-content:flex-end}.danger{background:#49292d;color:#ffb8bb}
+dialog hr{border:0;border-top:1px solid #394047;width:100%;margin:5px 0}
+button:hover,a:hover{filter:brightness(1.16)}button:focus-visible,a:focus-visible{outline:2px solid #9ed5ff}
+@media(max-width:720px){main,nav{padding:16px}#sessions article{grid-template-columns:1fr;padding:16px}.links{max-width:none;justify-content:flex-start}.tabs{gap:3px}.tabs button{padding:8px}}
 </style></head>
 <body><header><nav><strong><b>Y</b> / scores &nbsp; · &nbsp; Receiver</strong><span id="health">Connecting…</span></nav></header>
 <main><div class="line"><h1>Recordings</h1><p id="space"></p></div>
@@ -51,8 +71,14 @@ button{background:#a7d6ff;color:#102031;border:0;border-radius:8px;font-weight:6
 <small class="wide">Use forward slashes, e.g. Season 2026/Court 2. Change drives in the receiver .env file. The timeout applies to open recordings. Folder and preview choices apply to new files.</small>
 <div class="wide"><button id="save" disabled>Save settings</button><output id="message" role="status"></output></div>
 </form></details>
-<p id="summary"></p><section id="sessions"></section>
-<footer>Original parts stay in the inbox. Snapshot downloads stop at the most recent complete part. Check the Pi upload queue before archiving.</footer></main>
+<p id="summary"></p><section id="transfers" aria-label="Incoming segments"></section>
+<div class="tools"><input type="search" id="search" placeholder="Search recordings, dates or IDs" aria-label="Search recordings">
+<select id="collection" aria-label="Collection"><option value="">All collections</option></select>
+<select id="sort" aria-label="Sort recordings"><option value="recent">Newest first</option><option value="old">Oldest first</option><option value="name">Name A–Z</option></select></div>
+<div class="tabs" id="filters" aria-label="Filter recordings"></div>
+<section id="sessions"></section>
+<footer>Missing counts cover gaps through the highest segment received. Check the Pi queue for parts still to come.</footer></main>
+<dialog id="manage" aria-labelledby="dialogTitle"><h2 id="dialogTitle"></h2><p id="subject"></p><form id="actions"></form><p id="issue" role="alert"></p></dialog>
 <script>
 const el=id=>document.getElementById(id);
 function tag(name,value){const n=document.createElement(name);n.textContent=value;return n}
@@ -120,11 +146,147 @@ el('settings').onsubmit=async e=>{
  }catch{el('message').textContent='Could not save. Check the folders and idle minutes.'}
  finally{el('save').disabled=false}
 };
+let recordings=[], filter='All', rootsView={}, refreshTimer, refreshId=0;
+const dialog=el('manage'), form=el('actions'), expanded=new Set();
+function button(label,fn,cls='alt'){
+ const b=tag('button',label); b.type='button'; b.className=cls;b.onclick=fn; return b;
+}
+function dateOf(s){
+ return new Date(s.session.slice(0,16).replace(/(....)(..)(..)T(..)(..)(..)Z/,'$1-$2-$3T$4:$5:$6Z')).toLocaleString();
+}
+function duration(n){
+ const t=Math.round(n);
+ return [Math.floor(t/3600),Math.floor(t/60)%60,t%60].map(x=>String(x).padStart(2,'0')).join(':');
+}
+function needs(s){
+ return !!(s.error||s.inputs?.some(i=>i.waiting||i.missing)||/failed|missing|check|invalid/i.test(s.state));
+}
+function title(s){return s.title||dateOf(s)}
+function pathText(path){
+ return path.replace(/^\/growing\//,()=>rootsView.live+'/').replace(/^\/library\//,()=>rootsView.final+'/');
+}
+function showLibrary(){
+ const names=[...new Set(recordings.map(s=>s.collection).filter(Boolean))].sort();
+ const list=el('collection'),before=list.value;
+ if(list.dataset.names!==JSON.stringify(names)){
+  list.replaceChildren(new Option('All collections',''),...names.map(n=>new Option(n,n)));
+  if(names.includes(before))list.value=before;
+  list.dataset.names=JSON.stringify(names);
+ }
+ const q=el('search').value.toLowerCase().trim();
+ const items=recordings.filter(s=>(!list.value||list.value===s.collection)&&
+  [s.session,s.title,s.collection,dateOf(s),s.state].join(' ').toLowerCase().includes(q));
+ const filters={'All':s=>!s.dismissed,'Needs attention':s=>!s.dismissed&&needs(s),
+  'Ready':s=>!s.dismissed&&(s.file?.endsWith('.mp4')||s.recovery),'Dismissed':s=>s.dismissed};
+ el('filters').replaceChildren(...Object.entries(filters).map(([k,fn])=>{
+  const b=button(k+' · '+items.filter(fn).length,()=>{filter=k;showLibrary()},'');
+  b.setAttribute('aria-pressed',String(filter===k));return b;
+ }));
+ const visible=items.filter(filters[filter]);
+ if(el('sort').value==='name')visible.sort((a,b)=>title(a).localeCompare(title(b)));
+ if(el('sort').value==='old')visible.reverse();
+ const rows=visible.map(s=>{
+  const card=document.createElement('article'), body=document.createElement('div'), links=document.createElement('div');
+  links.className='links';
+  const warning=needs(s),waiting=s.inputs?.find(i=>i.waiting)?.waiting;
+  const badge=tag('span',s.recovering?'Creating partial MP4':s.error?'Recovery failed':waiting||
+   (s.state==='Ready'?'MP4 ready':s.state));
+  badge.className='badge '+(warning?'warn':s.state==='Ready'?'':'neutral');
+  const top=tag('div','');top.className='buttons';top.append(tag('h2',title(s)),badge);
+  body.append(top);
+  const meta=tag('p',[s.collection,s.title&&dateOf(s),s.session.slice(41,49),s.session.length>49&&'From part '+Number(s.session.slice(-8)),
+    s.duration&&duration(s.duration),s.bytes&&(s.bytes/2**20).toFixed(1)+' MiB',
+    s.videoOnly?'Video only':s.audioRepaired?'Audio repaired':'',s.remaining!=null&&'Closes in '+duration(s.remaining)].filter(Boolean).join(' · '));
+  meta.className='meta';body.append(meta);
+  for(const i of s.inputs||[]){
+   const stats=tag('div','');stats.className='stats';
+   if(s.inputs.length>1)stats.append(tag('strong',i.session.slice(-8)));
+   for(const k of ['received','assembled','missing']){
+    const stat=tag('div','');stat.append(tag('strong',i[k]),' '+k);
+    if(k==='missing'&&i[k])stat.className='warning';stats.append(stat);
+   }
+   body.append(stats);
+   if(i.gaps){const hint=tag('small','Missing segments '+i.gaps);hint.className='warning';body.append(hint)}
+  }
+  if(s.error)body.append(tag('small',s.error));
+  if(s.recovery)body.append(tag('small','Partial MP4 · '+s.recovery.count+' chunks · '+duration(s.recovery.duration)+(s.recovery.videoOnly?' · Video only':'')));
+  const details=document.createElement('details');details.open=expanded.has(s.session);
+  details.append(tag('summary','File details'),tag('small',s.session),tag('small',s.chunks+' source chunks · '+s.count+' in original output · '+s.state));
+  for(const file of [s.location,s.recovery?.location])if(file)details.append(tag('small',pathText(file)));
+  details.ontoggle=()=>{if(details.isConnected)details.open?expanded.add(s.session):expanded.delete(s.session)};
+  body.append(details);
+  function download(label,file){const a=tag('a',label);a.href='/files/'+file;links.append(a)}
+  if(s.file)download(s.file.endsWith('.ts')?'TS snapshot':'Download MP4',s.file);
+  if(s.recovery)download('Partial MP4',s.recovery.file);
+  if(s.chunks&&warning&&!s.recovering&&!s.recovery)links.append(button('Create partial MP4',()=>manage(s,'recover'),''));
+  links.append(button('Manage',()=>manage(s)));
+  card.append(body,links);return card;
+ });
+ if(!rows.length){const empty=tag('p','No recordings in this view.');empty.className='empty';rows.push(empty)}
+ el('sessions').replaceChildren(...rows);
+}
+el('search').oninput=el('collection').onchange=el('sort').onchange=showLibrary;
+function manage(s,action='edit'){
+ const deletion=['output','partial','chunks','all'].includes(action);
+ const labels={edit:'Organize recording',recover:s.recovery?'Rebuild partial MP4':'Create partial MP4',
+  output:'Delete original output',partial:'Delete partial MP4',chunks:'Delete source chunks',all:'Delete everything'};
+ el('dialogTitle').textContent=labels[action];el('subject').textContent=title(s)+' · '+s.session.slice(41,49);
+ el('issue').textContent='';form.replaceChildren();
+ function field(label,key,value=''){
+  const group=tag('label',label),input=document.createElement('input');input.name=key;input.maxLength=100;input.value=value;
+  group.append(input);form.append(group);return input;
+ }
+ function buttons(...nodes){const bar=tag('div','');bar.className='buttons';bar.append(...nodes);form.append(bar)}
+ const submit=button(action==='edit'?'Save changes':labels[action],null,deletion?'danger':'');submit.type='submit';
+ const cancel=button('Cancel',()=>dialog.close());
+ if(action==='edit'){
+  field('Recording name','title',s.title).placeholder=dateOf(s);
+  field('Collection','collection',s.collection).placeholder='Tournament or court';
+  form.append(tag('small','Names appear in the library and on downloads. Files on disk keep their original IDs.'));
+  buttons(cancel,submit);
+  form.append(document.createElement('hr'));
+  const dismiss=s.dismissed?'restore':'dismiss';
+  buttons(button(s.dismissed?'Restore':'Dismiss',()=>run(dismiss)),
+    ...(s.chunks&&!s.recovering?[button(labels.recover,()=>manage(s,'recover'))]:[]));
+  form.append(tag('small','Dismiss hides this entry without stopping assembly or deleting files.'));
+  if(s.busy)form.append(tag('small','Deletion is available after assembly and exports finish.'));
+  else{
+   const actions=[s.file&&'output',s.recovery&&'partial',s.chunks&&'chunks','all'].filter(Boolean);
+   buttons(...actions.map(k=>button(labels[k],()=>manage(s,k),'danger')));
+  }
+ }else if(deletion){
+  const what={output:'the original output file only',partial:'the partial MP4 only',
+   chunks:'all '+s.chunks+' source chunks and their metadata. Existing MP4s stay available',
+   all:'all output files and '+s.chunks+' source chunks with their metadata'}[action];
+  form.append(tag('p','Permanently remove '+what+'. This cannot be undone. The Pi may already have marked these chunks as delivered.'));
+  const confirm=field('Type DELETE to confirm','confirm');confirm.required=true;confirm.pattern='DELETE';confirm.autocomplete='off';
+  buttons(cancel,submit);
+ }else{
+  form.append(tag('p','Join '+s.chunks+' available chunks in sequence. Missing time will be skipped. The original recording and its chunks stay untouched.'));
+  for(const i of s.inputs||[])if(i.gaps)form.append(tag('small','Missing segments '+i.gaps));
+  if(s.recovery)form.append(tag('p','This replaces the previous partial MP4 after a successful export.'));
+  buttons(cancel,submit);
+ }
+ async function run(op){
+  const data={session:s.session,version:s.version,action:op,...Object.fromEntries(new FormData(form))};
+  const controls=[...form.querySelectorAll('button')];controls.forEach(b=>b.disabled=true);
+  try{
+   const response=await fetch('/api/recording',{method:'POST',headers:{'Content-Type':'application/json','X-Receiver':'dashboard'},body:JSON.stringify(data)});
+   if(!response.ok)throw Error((await response.json()).error||'Could not apply change.');
+   dialog.close();refresh();
+  }catch(e){el('issue').textContent=e.message;controls.forEach(b=>b.disabled=false)}
+ }
+ form.onsubmit=e=>{e.preventDefault();run(action)};
+ if(!dialog.open)dialog.showModal();
+}
 async function refresh(){
+ clearTimeout(refreshTimer);
+ const request=++refreshId;
  try{
   const response=await fetch('/api/status',{cache:'no-store',signal:AbortSignal.timeout(6000)});
   if(!response.ok)throw Error();
   const {sessions,free,updated,settings,roots,connection}=await response.json();
+  if(request!==refreshId)return;
   renderConnection(connection);
   if(!initialized){
     for(const [key,value] of Object.entries(settings))el(key)[typeof value==='boolean'?'checked':'value']=value;
@@ -135,21 +297,20 @@ async function refresh(){
   el('policy').textContent=(settings.early?'Immediate TS':'MP4 only')+' · '+settings.idleMinutes+' min idle';
   el('health').textContent=updated?'Receiver online':'Checking storage…';el('health').dataset.up=!!updated;
   el('space').textContent=(free/2**30).toFixed(1)+' GiB free for MP4';
-  el('summary').textContent=sessions.length?sessions.filter(s=>s.state==='Ready').length+' ready · Last scan '+new Date(updated*1000).toLocaleTimeString():'Waiting for the first upload';
-  el('sessions').replaceChildren(...sessions.map(s=>{
-   const row=document.createElement('article'),title=document.createElement('div'),id=s.session;
-   const date=id.slice(0,16).replace(/(....)(..)(..)T(..)(..)(..)Z/,'$1-$2-$3T$4:$5:$6Z');
-   const info=[s.count+(s.count===1?' segment':' segments'),s.bytes?(s.bytes/2**20).toFixed(1)+' MiB':'',s.duration?s.duration+' s':'',s.audioRepaired?'Audio repaired':'',id.slice(-8)];
-   title.append(tag('strong',new Date(date).toLocaleString()),tag('small',info.filter(Boolean).join(' · ')));
-   if(s.location)title.append(tag('small',s.location.replace(/^\/growing\//,()=>roots.live+'/').replace(/^\/library\//,()=>roots.final+'/')));
-   row.append(title,tag('span',s.state+(s.remaining!=null?' · closes in '+Math.floor(s.remaining/60)+':'+String(s.remaining%60).padStart(2,'0'):'')));
-   if(s.file){
-    const link=tag('a',s.file.endsWith('.ts')?'Download TS snapshot':'Download MP4');link.href='/files/'+s.file;row.append(link);
-   }
-   return row;
+  el('summary').textContent=sessions.length?'Last scan · '+new Date(updated*1000).toLocaleTimeString():'Waiting for the first upload';
+  el('transfers').replaceChildren(...(connection.transfers||[]).map(t=>{
+   const card=document.createElement('article'), body=document.createElement('div');
+   const bar=document.createElement('progress'), mib=n=>(n/2**20).toFixed(1);
+   const phase=t.received===t.total?'Verifying':t.idleSeconds>=30?'No new bytes for '+t.idleSeconds+' s':'Receiving';
+   bar.max=t.total;bar.value=t.received;bar.setAttribute('aria-label','Segment '+t.index);
+   body.append(tag('strong',phase+' · segment '+t.index+' · '+t.name+' · '+t.session.slice(-8)),bar,
+    tag('small',mib(t.received)+' of '+mib(t.total)+' MiB · '+Math.floor(100*t.received/t.total)+'% of this segment'));
+   card.append(body);return card;
   }));
- }catch{el('health').textContent='Receiver offline';el('health').dataset.up=false}
- setTimeout(refresh,4000);
+  const changed=JSON.stringify(recordings)!==JSON.stringify(sessions)||JSON.stringify(rootsView)!==JSON.stringify(roots);
+  recordings=sessions;rootsView=roots;if(changed)showLibrary();
+ }catch{el('transfers').replaceChildren();el('health').textContent='Receiver offline';el('health').dataset.up=false}
+ if(request===refreshId)refreshTimer=setTimeout(refresh,4000);
 }
 refresh();
 </script></body></html>

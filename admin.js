@@ -72,7 +72,7 @@ window.addEventListener('error',e=>{document.getElementById('loginError').textCo
 const $=id=>document.getElementById(id);let mode='',modeDirty=false,initialized=false,polling=false,platformAvailable=false,manualState=null,manualBusy=false,manualActive=false,manualSetupDirty=false,clockEditorDirty=false;
 let recoveryBusy=false;let csrfToken='',setupState=null,setupPolling=false,language=localStorage.getItem('yscores-language')==='es'?'es':'en';
 async function api(path,body){const response=await fetch(path,{cache:'no-store',...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Scoreboard-Request':'1','X-Scoreboard-CSRF':csrfToken},body:JSON.stringify(body)})});const value=await response.json();if(!response.ok){if(response.status===401)lock();throw Error(value.error||'Request failed')}if(value.csrfToken)csrfToken=value.csrfToken;return value}
-function lock(){clearHotspotCode();builtinEditing=false;builtInRadio=null;chooseRadio(false);$('hotspotAccess').open=false;$('networkForm').reset();usbEditing=false;usbRadio=null;resetUsbForm();clearWifiScan();resetVideo();++rosterRequest;prepared=null;expectsRoster=false;rosterKey='';$('protocolCard').hidden=true;$('protocolTitle').textContent='';document.querySelectorAll('.protocol-player').forEach(el=>el.remove());teamLanguage=null;$('preparedRoster').open=false;$('rosterContents').replaceChildren();$('gameHistory').open=false;$('gameHistoryList').replaceChildren();$('overlayUrl').value='';$('overlayUrl').hidden=true;if($("resetDialog").open)$("resetDialog").close();pendingReset=null;initialized=false;csrfToken='';setupState=null;navigationReady=false;$('headerDeviceName').textContent='Y-Scores';document.body.removeAttribute('data-onboarding');$('pairingPin').textContent='';$('pairingExpiry').textContent='';$('app').hidden=true;$('login').hidden=false;$('logout').hidden=true}
+function lock(){$('pinForm').reset();$('pinFeedback').textContent='';clearHotspotCode();builtinEditing=false;builtInRadio=null;chooseRadio(false);$('hotspotAccess').open=false;$('networkForm').reset();usbEditing=false;usbRadio=null;resetUsbForm();clearWifiScan();resetVideo();++rosterRequest;prepared=null;expectsRoster=false;rosterKey='';$('protocolCard').hidden=true;$('protocolTitle').textContent='';document.querySelectorAll('.protocol-player').forEach(el=>el.remove());teamLanguage=null;$('preparedRoster').open=false;$('rosterContents').replaceChildren();$('gameHistory').open=false;$('gameHistoryList').replaceChildren();$('overlayUrl').value='';$('overlayUrl').hidden=true;if($("resetDialog").open)$("resetDialog").close();pendingReset=null;initialized=false;csrfToken='';setupState=null;navigationReady=false;$('headerDeviceName').textContent='Y-Scores';document.body.removeAttribute('data-onboarding');$('pairingPin').textContent='';$('pairingExpiry').textContent='';$('app').hidden=true;$('login').hidden=false;$('logout').hidden=true}
 function option(select,value,label){const item=document.createElement('option');item.value=value;item.textContent=label;select.append(item)}
 let resuming=false;
 function renderOwnership(s){
@@ -106,6 +106,17 @@ document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{chooseMode(b.
 $('brightness').oninput=()=>{$('brightnessValue').textContent=$('brightness').value+'%'};
 const applySettings=async e=>{e.preventDefault();$('apply').disabled=true;$('feedback').classList.remove('error');delete $('feedback').dataset.i18n;$('feedback').textContent='…';try{await api('/api/config',{...(modeDirty?{mode}:{}),brightness:Number($('brightness').value)/100,swap_teams:$('swapTeams').checked,timezone:$('timezone').value});modeDirty=false;$('feedback').dataset.i18n='saved';$('feedback').textContent=setupCopy[language].saved;await refreshStatus()}catch(e){$('feedback').classList.add('error');$('feedback').textContent=e.message}finally{$('apply').disabled=false}};
 $('loginForm').onsubmit=login;
+$('pinForm').onsubmit=async e=>{
+  e.preventDefault();
+  const c=setupCopy[language], feedback=$('pinFeedback');
+  if($('newPin').value!==$('repeatPin').value){feedback.textContent=c.pinMismatch;return}
+  try{
+    await api('/api/admin-pin',{current:$('currentPin').value,new:$('newPin').value});
+    lock();
+    $('pin').focus();
+    $('loginError').textContent=c.pinChanged;
+  }catch(error){feedback.textContent=error.message}
+};
 $('settings').onsubmit=applySettings;
 
 
@@ -143,8 +154,7 @@ Object.assign(uiCopy.en,{
   vConnect:'Test connection',vUpload:'Test upload',vProbeHint:'Test upload leaves a small test file in the folder. Tests do not save changes or send queued video.',vTesting:'Testing…',vChecked:'Connection successful',vUploaded:'Test file uploaded and verified',
   vSession:'Current recording',vStorage:'Recording storage',vQueue:'Upload queue',vVerified:'verified locally',vParts:'segments',
   vCheck:'Verifying',vMatch:'Match',vUpdated:'Last report',vLast:'Last verified',vCamera:'Camera input',
-  vCameraHelp:'This page sends credentials over HTTP. Use a trusted private network. Changing the camera or court starts a new session. Leave the URL blank to keep it.',
-  vCourt:'Court ID',vInput:'Connection',vSource:'Camera or listener URL',vKeep:'Saved · leave blank to keep',
+  vCourt:'Court ID',vInput:'Connection',vSource:'Camera or listener URL',
   vDelivery:'Footage delivery',vDeliveryHelp:'Send original video and match metadata for remote production. Local mode keeps queued files locally. A transfer in progress finishes at its original destination.',
   vBoardName:'Scoreboard name',vInvite:'One-time invitation',vPair:'Pair with PC',vLocal:'Local address · tried first',vExternal:'Public IP or hostname',vPort:'TCP port',
   vPairHelp:'On the PC, open Connect scoreboards and create an invitation. Paste the code here on a trusted network. After pairing, test the upload and save. No camera footage is sent during the test.',
@@ -172,8 +182,7 @@ Object.assign(uiCopy.es,{
   vConnect:'Probar conexión',vUpload:'Probar subida',vProbeHint:'La prueba deja un archivo pequeño. No guarda cambios ni envía vídeos.',vTesting:'Probando…',vChecked:'Conexión correcta',vUploaded:'Archivo subido y verificado',
   vSession:'Grabación actual',vStorage:'Almacenamiento',vQueue:'Cola de subida',vVerified:'verificados localmente',vParts:'segmentos',
   vCheck:'Verificando',vMatch:'Partido',vUpdated:'Último informe',vLast:'Última verificación',vCamera:'Entrada de cámara',
-  vCameraHelp:'Esta página envía credenciales por HTTP. Usa una red privada de confianza. Cambiar la cámara o la cancha inicia otra sesión. Deja la URL vacía para conservarla.',
-  vCourt:'ID de cancha',vInput:'Conexión',vSource:'URL de cámara o recepción',vKeep:'Guardado · deja en blanco para conservar',
+  vCourt:'ID de cancha',vInput:'Conexión',vSource:'URL de cámara o recepción',
   vDelivery:'Envío de vídeo',vDeliveryHelp:'Envía el vídeo original y los datos del partido para producción remota. El modo local conserva la cola localmente. La transferencia en curso termina en su destino original.',
   vBoardName:'Nombre del marcador',vInvite:'Invitación de un solo uso',vPair:'Vincular al PC',vLocal:'Dirección local · primera opción',vExternal:'IP pública o dominio',vPort:'Puerto TCP',
   vPairHelp:'En el PC abre Connect scoreboards y crea una invitación. Pega el código aquí en una red de confianza. Tras vincular, prueba la subida y guarda. La prueba no envía grabaciones.',
@@ -206,6 +215,68 @@ Object.assign(setupCopy.es,{
   vWifi:'Wi-Fi interno',vUSB:'Wi-Fi USB',vHotspot:'Punto de acceso'
 });
 let videoDirty=false,videoSaving=false,videoRequest=0,videoConfig=null;
+Object.assign(uiCopy.en,{
+  changePin:'Change admin PIN',currentPin:'Current PIN',newPin:'New six-digit PIN',repeatPin:'Repeat new PIN',
+  pinHelp:'This changes local access to this scoreboard and signs out all browsers. Save the new PIN in your password manager on a trusted device.',
+  pinMismatch:'The new PINs do not match.',pinChanged:'PIN changed. Unlock with your new PIN.',
+  savedSource:'Saved camera URL',showSource:'Show full URL and credentials',hideSource:'Hide URL',
+  replaceSource:'Replace URL',keepSource:'Keep saved URL',stored:'Saved',replace:'Replace',keep:'Cancel replacement',
+  vCameraHelp:'Use a trusted private network. The full URL can contain a password or stream key. Changing the camera or court starts a new session.'
+});
+Object.assign(uiCopy.es,{
+  changePin:'Cambiar PIN de administración',currentPin:'PIN actual',newPin:'Nuevo PIN de seis dígitos',repeatPin:'Repite el nuevo PIN',
+  pinHelp:'Cambia el acceso local al marcador y cierra todas las sesiones. Guarda el PIN en tu gestor de contraseñas en un dispositivo de confianza.',
+  pinMismatch:'Los PIN nuevos no coinciden.',pinChanged:'PIN actualizado. Entra con el nuevo PIN.',
+  savedSource:'URL de cámara guardada',showSource:'Mostrar URL completa y credenciales',hideSource:'Ocultar URL',
+  replaceSource:'Reemplazar URL',keepSource:'Conservar URL guardada',stored:'Guardado',replace:'Reemplazar',keep:'Cancelar cambio',
+  vCameraHelp:'Usa una red privada de confianza. La URL puede contener una contraseña o clave de transmisión. Cambiar la cámara o la cancha inicia otra sesión.'
+});
+let editingSource=false,editingPassword=false,editingKey=false,revealTimer,sourceRequest=0;
+function hideSource(){
+  ++sourceRequest;
+  clearTimeout(revealTimer);
+  revealTimer=null;
+  $('sourcePreview').textContent=videoConfig?.sourceEndpoint||'';
+  $('showSource').textContent=setupCopy[language].showSource;
+}
+$('showSource').onclick=async()=>{
+  if(revealTimer){hideSource();return}
+  const request=++sourceRequest;
+  try{
+    const data=await api('/api/video/source',{revision:videoConfig.revision});
+    if(request!==sourceRequest)return;
+    $('sourcePreview').textContent=data.source;
+    $('showSource').textContent=setupCopy[language].hideSource;
+    revealTimer=setTimeout(hideSource,30000);
+  }catch(e){$('vFeedback').textContent=e.message}
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)hideSource()});
+window.addEventListener('hashchange',hideSource);
+function resetSecrets(){
+  editingSource=editingPassword=editingKey=false;
+  hideSource();
+}
+function editSource(value){
+  editingSource=true;
+  $('vSource').value=value;
+  renderListener();
+}
+$('replaceSource').onclick=()=>{
+  if(editingSource){
+    editingSource=false;
+    $('vSource').value='';
+    $('vInput').value=videoConfig.listen?'push':'pull';
+    $('vAll').checked=listener?.ip==='0.0.0.0'&&listener?.standard;
+    chosenIp='';
+  }else{
+    $('vAll').checked=false;
+    editSource(revealTimer?$('sourcePreview').textContent:'');
+  }
+  hideSource();
+  videoFields();
+};
+$('replacePassword').onclick=()=>{editingPassword=!editingPassword;$('vPassword').value='';videoFields()};
+$('replaceKey').onclick=()=>{editingKey=!editingKey;$('vKey').value='';videoFields()};
 let listener=null,chosenIp='';
 function renderListener(){
   const c=setupCopy[language], info=listener||{}, addresses=info.addresses||[];
@@ -240,7 +311,13 @@ function renderListener(){
   $('vSavedUrl').textContent=savedUrl;
   const custom=info.ip&&!info.standard;
   $('vAll').disabled=!!custom;
-  $('vSource').closest('label').hidden=all&&!custom&&$('vInput').value==='push';
+  const automatic=all&&!custom&&$('vInput').value==='push';
+  $('savedSource').hidden=!videoConfig?.hasSource;
+  $('replaceSource').textContent=editingSource?c.keepSource:c.replaceSource;
+  $('showSource').textContent=revealTimer?c.hideSource:c.showSource;
+  $('vSource').disabled=automatic||!!(videoConfig?.hasSource&&!editingSource);
+  $('vSource').required=!$('vSource').disabled;
+  $('vSource').closest('label').hidden=$('vSource').disabled;
   const server=ip&&!custom?'rtmp://'+ip+':'+(info.port||1935)+'/live':'';
   const url=server?server+'/court2':'';
   $('vExample').hidden=!url;
@@ -252,16 +329,16 @@ function renderListener(){
   $('vUse').hidden=!!current||all;
 }
 $('vAll').onchange=()=>{
-  if(!$('vAll').checked&&listener?.ip==='0.0.0.0')$('vSource').value=$('vPiUrl').textContent;
+  if(!$('vAll').checked)editSource($('vPiUrl').textContent);
   renderListener();
 };
 $('vAddress').onchange=()=>{
   chosenIp=$('vAddress').value;
   renderListener();
-  if(!$('vAll').checked&&listener?.standard)$('vSource').value=$('vPiUrl').textContent;
+  if(!$('vAll').checked&&listener?.standard)editSource($('vPiUrl').textContent);
 };
 $('vUse').onclick=()=>{
-  $('vSource').value=$('vPiUrl').textContent;
+  editSource($('vPiUrl').textContent);
   $('vSource').focus();
 };
 let pairedDevice='', recorderSupportsPairing=false;
@@ -294,6 +371,7 @@ function resetVideo(){
   loadPeer(null);recorderSupportsPairing=false;
   videoRequest++;
   videoConfig=null;
+  resetSecrets();
   listener=null;chosenIp='';renderListener();
   videoDirty=false;
   $('vConfig').reset();
@@ -316,12 +394,24 @@ function videoFields(){
   $('vPathRow').hidden=paired||provider==='local';
   $('vPathLabel').textContent=cloud?c.vBucket:smb?c.vShare:c.vRemote;
   $('vPath').placeholder=cloud?'bucket/court-1':smb?'Recordings/court-2':'archive:folder/court-1';
-  $('vKeyHint').textContent=videoConfig?.hasKey?c.vKeep:'';
+  const savedPassword=videoConfig?.hasPassword&&$('vHost').value.trim()===videoConfig.smbHost&&$('vUser').value.trim()===videoConfig.smbUser;
+  $('replacePassword').hidden=!savedPassword;
+  $('replacePassword').textContent=c.vPassword+' · '+(editingPassword?c.keep:c.stored+' · '+c.replace);
+  $('vPassword').disabled=!smb||!!(savedPassword&&!editingPassword);
+  $('vPassword').required=!$('vPassword').disabled;
+  $('vPassword').closest('label').hidden=$('vPassword').disabled;
+  $('replaceKey').hidden=!cloud||!videoConfig?.hasKey;
+  $('replaceKey').textContent=(videoConfig?.keyAccount||c.vKey)+' · '+(editingKey?c.keep:c.stored+' · '+c.replace);
+  $('vKey').disabled=!cloud||!!(videoConfig?.hasKey&&!editingKey);
+  $('vKey').required=!$('vKey').disabled;
+  $('vKey').hidden=$('vKey').disabled;
+  $('vKeyHint').textContent=videoConfig?.keyAccount||'';
   renderListener();
-  $('vSource').placeholder=videoConfig?.hasSource?c.vKeep:$('vInput').value==='push'?$('vPiUrl').textContent:'rtsp://192.168.10.20:554/stream1';
+  $('vSource').placeholder=$('vInput').value==='push'?$('vPiUrl').textContent:'rtsp://192.168.10.20:554/stream1';
 }
 function loadVideoConfig(config,pending){
   videoConfig=config;
+  resetSecrets();
   $('vConfig').reset();
   $('vBoardName').value=setupState?.identity?.name||config.court||'Y-Scores';
   loadPeer(config.receiver?.device?config.receiver:pending);
@@ -331,7 +421,6 @@ function loadVideoConfig(config,pending){
   $('vProvider').value=config.provider;
   $('vHost').value=config.smbHost||'';
   $('vUser').value=config.smbUser||'';
-  $('vPassword').placeholder=config.smbHost?setupCopy[language].vKeep:'';
   $('vPath').value=config.destination;
   $('vLimit').value=config.limit;
   $('vSave').disabled=false;
@@ -340,18 +429,23 @@ $('vProvider').onchange=()=>{
   $('vPath').value=$('vProvider').value===videoConfig?.provider?videoConfig.destination:'';
   videoFields();
 };
-$('vInput').onchange=videoFields;
+$('vHost').oninput=$('vUser').oninput=videoFields;
+$('vInput').onchange=()=>{
+  if(videoConfig&&videoConfig.listen!==($('vInput').value==='push'))editSource('');
+  videoFields();
+};
 $('videoMode').onchange=()=>{videoDirty=true;renderGuide()};
 $('videoForm').onsubmit=event=>{event.preventDefault();refreshVideo({mode:$('videoMode').value})};
 $('vConfig').onsubmit=async event=>{
   event.preventDefault();
   if(!videoConfig||videoSaving)return;
+  if(!$('vSource').disabled&&!$('vSource').value.trim()){$('vSource').focus();return}
   const c=setupCopy[language], config=videoConfig;
-  const settings={revision:config.revision,source:$('vSource').value.trim(),court:$('vCourt').value.trim(),
+  const settings={revision:config.revision,source:$('vSource').disabled?'':$('vSource').value.trim(),court:$('vCourt').value.trim(),
     listen:$('vInput').value==='push',provider:$('vProvider').value,destination:$('vPath').value.trim(),limit:$('vLimit').value.trim()};
   if(settings.listen&&$('vAll').checked&&!$('vAll').disabled)
     settings.source='rtmp://0.0.0.0:'+(listener?.port||1935)+'/live/court2';
-  if(settings.provider==='smb')Object.assign(settings,{smbHost:$('vHost').value.trim(),smbUser:$('vUser').value.trim(),smbPassword:$('vPassword').value});
+  if(settings.provider==='smb')Object.assign(settings,{smbHost:$('vHost').value.trim(),smbUser:$('vUser').value.trim(),smbPassword:$('vPassword').disabled?'':$('vPassword').value});
   if(settings.provider==='companion')settings.receiver=selectedPeer();
   const file=$('vKey').files[0];
   if(settings.provider==='gcs'&&file){

@@ -51,6 +51,25 @@ class ReceiverTest(unittest.TestCase):
         self.assertTrue(audio_failure(b'[aac @ 123] Prediction is not allowed in AAC-LC.'))
         self.assertFalse(audio_failure(b'[vost#0:0/copy @ 123] Non-monotonic DTS'))
 
+    def test_empty_audio_requires_every_segment(self):
+        self.part(0)
+        self.part(1)
+        error = subprocess.CalledProcessError(1,'ffmpeg',stderr=b'sample rate not set')
+        for empty in (True, False):
+            row = {}
+            def export(cmd, **kwargs):
+                if '-c' in cmd:
+                    raise error
+                self.assertEqual('-an' in cmd, empty)
+                Path(cmd[-1]).write_bytes(b'mp4')
+            with patch('subprocess.run',side_effect=export), patch('receiver.empty_audio',
+                    side_effect=[True, empty]), patch('receiver.verify_video'), patch(
+                    'receiver.verify_repair'), patch('subprocess.check_output',return_value=b'2'):
+                Assembler(self.root,quiet=0).process(self.session,self.parts(),row)
+            self.assertEqual(row.get('videoOnly',False),empty)
+            self.assertEqual(row['audioRepaired'],not empty)
+            self.output.unlink()
+
     def test_unrelated_failure_preserves_previous_video(self):
         self.part(0)
         self.output.write_bytes(b'old')

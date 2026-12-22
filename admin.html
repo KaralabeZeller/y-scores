@@ -18,7 +18,7 @@
   <section id="login" class="login" aria-labelledby="loginTitle">
     <h1 id="loginTitle" data-i18n="loginTitle">Device access</h1>
     <p data-i18n="loginHelp">Enter the six-digit admin PIN for this scoreboard.</p>
-    <form id="loginForm"><label for="pin" data-i18n="adminPin">Admin PIN</label><input id="pin" type="text" inputmode="numeric" autocomplete="off" pattern="[0-9]{6}" maxlength="6" required><button class="primary" type="submit" data-i18n="unlockDevice">Unlock device</button><div id="loginError" class="feedback error" role="alert"></div></form>
+    <form id="loginForm" method="post"><input type="hidden" name="username" autocomplete="username" value="admin"><label for="pin" data-i18n="adminPin">Admin PIN</label><input id="pin" name="password" type="password" inputmode="numeric" autocomplete="current-password" pattern="[0-9]{6}" maxlength="6" required><button class="primary" type="submit" data-i18n="unlockDevice">Unlock device</button><div id="loginError" class="feedback error" role="alert"></div></form>
     <p class="hint" data-i18n="localAccessHelp">Local access works without a Y-Sports account. Use the PIN shown on the display during first-time setup.</p>
   </section>
   <div id="app" class="layout" hidden>
@@ -187,6 +187,12 @@
                 </div>
                 <p class="hint" id="vAddressHint"></p>
               </div>
+              <div id="savedSource" hidden>
+                <strong data-i18n="savedSource"></strong>
+                <p id="sourcePreview" style="overflow-wrap:anywhere"></p>
+                <button type="button" id="showSource"></button>
+                <button type="button" id="replaceSource"></button>
+              </div>
               <label><span data-i18n="vSource"></span><input type="password" id="vSource" maxlength="1024" autocomplete="new-password"></label>
             </div>
           </div>
@@ -216,10 +222,10 @@
               <div class="vFields" id="vPC" hidden>
                 <label><span data-i18n="vHost"></span><input id="vHost" placeholder="192.168.0.95"></label>
                 <label><span data-i18n="vUser"></span><input id="vUser" autocomplete="off"></label>
-                <label><span data-i18n="vPassword"></span><input type="password" id="vPassword" autocomplete="new-password"></label>
+                <button type="button" id="replacePassword" hidden></button><label><span data-i18n="vPassword"></span><input type="password" id="vPassword" autocomplete="new-password"></label>
               </div>
               <label id="vPathRow"><span id="vPathLabel"></span><input id="vPath" maxlength="500"></label>
-              <label id="vKeyRow"><span data-i18n="vKey"></span><input type="file" id="vKey" accept=".json,application/json"><small id="vKeyHint"></small></label>
+              <button type="button" id="replaceKey" hidden></button><label id="vKeyRow"><span data-i18n="vKey"></span><input type="file" id="vKey" accept=".json,application/json"><small id="vKeyHint"></small></label>
               <label id="vLimitRow"><span data-i18n="vLimit"></span><input id="vLimit" placeholder="1M"></label>
             </div>
           </div>
@@ -323,7 +329,19 @@
         <div class="setup-footer" data-setup-only hidden><span class="hint" data-i18n="ethernetContinue">Already connected? Continue with this connection.</span><button class="primary" type="button" data-view="device" data-i18n="continueDevice">Continue to device</button></div>
       </section>
 
-      <section data-page="device" hidden><form class="section" id="identityForm"><div class="setting-row"><div class="setting-description"><h2 data-i18n="deviceName">Device name</h2><p data-i18n="deviceNameHelp">Use a recognizable name, such as the venue and court.</p></div><div><label for="deviceName" data-i18n="deviceName">Device name</label><input id="deviceName" maxlength="64" required autocomplete="off"><details><summary data-i18n="advancedId">Device ID (advanced)</summary><label for="deviceId" data-i18n="deviceId">Unique device ID</label><input id="deviceId" required spellcheck="false"><p class="hint" data-i18n="idWarning"></p></details></div></div><div class="form-footer"><button class="primary" type="submit" data-i18n="saveIdentity">Save device name</button></div></form><div class="setup-footer" data-setup-only hidden><span class="hint" data-i18n="saveBeforeContinue">Save this device's name before continuing.</span><button id="continueAccount" class="primary" type="button" data-view="account" data-i18n="continueAccount">Continue to account</button></div></section>
+      <section data-page="device" hidden><form class="section" id="identityForm"><div class="setting-row"><div class="setting-description"><h2 data-i18n="deviceName">Device name</h2><p data-i18n="deviceNameHelp">Use a recognizable name, such as the venue and court.</p></div><div><label for="deviceName" data-i18n="deviceName">Device name</label><input id="deviceName" maxlength="64" required autocomplete="off"><details><summary data-i18n="advancedId">Device ID (advanced)</summary><label for="deviceId" data-i18n="deviceId">Unique device ID</label><input id="deviceId" required spellcheck="false"><p class="hint" data-i18n="idWarning"></p></details></div></div><div class="form-footer"><button class="primary" type="submit" data-i18n="saveIdentity">Save device name</button></div></form>
+        <form class="section" id="pinForm" method="post">
+          <div class="setting-row">
+            <div class="setting-description"><h2 data-i18n="changePin">Change admin PIN</h2><p data-i18n="pinHelp"></p></div>
+            <div class="vFields">
+              <input type="hidden" name="username" autocomplete="username" value="admin">
+              <label><span data-i18n="currentPin"></span><input id="currentPin" name="current" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="current-password" required></label>
+              <label><span data-i18n="newPin"></span><input id="newPin" name="new" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="new-password" required></label>
+              <label><span data-i18n="repeatPin"></span><input id="repeatPin" name="confirm" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="new-password" required></label>
+            </div>
+          </div>
+          <div class="form-footer"><span id="pinFeedback" role="status"></span><button class="primary" type="submit" data-i18n="changePin"></button></div>
+        </form><div class="setup-footer" data-setup-only hidden><span class="hint" data-i18n="saveBeforeContinue">Save this device's name before continuing.</span><button id="continueAccount" class="primary" type="button" data-view="account" data-i18n="continueAccount">Continue to account</button></div></section>
 
       <section data-page="account" hidden><div class="section"><div class="setting-row"><div class="setting-description"><h2 data-i18n="accountTitle">Y-Sports account</h2><p data-i18n="accountHelp"></p></div><div><p id="platformStatus" role="status"></p><div id="pairingDetails" hidden><output id="pairingPin" class="pairing-code"></output><p class="hint" id="pairingExpiry"></p></div><div class="actions"><button id="generatePin" class="primary" type="button" data-i18n="generatePin">Generate pairing PIN</button><button id="cancelPin" class="secondary" type="button" hidden data-i18n="cancelPin">Cancel pairing</button></div></div></div><div class="setting-row"><div class="setting-description"><h3 data-i18n="platformEnabled">Account connection and device status</h3><p data-i18n="platformLimit"></p></div><div><label class="check"><input id="platformEnabled" type="checkbox"><span data-i18n="enableConnection">Enable Y-Sports connection</span></label></div></div>
         <section id="credentialRecovery" class="setting-row" hidden><div class="setting-description"><h3 data-i18n="credentialRecoveryTitle">Recover a revoked credential</h3><p data-i18n="credentialRecoveryHelp"></p></div><form id="credentialRecoveryForm"><label for="recoveryCode" data-i18n="recoveryCode">Twelve-digit recovery code</label><input id="recoveryCode" type="text" inputmode="numeric" autocomplete="off" pattern="[0-9 ]{12,14}" maxlength="14" required><div class="actions"><button id="recoverCredential" class="secondary" type="submit" data-i18n="recoverCredential">Recover device credential</button></div></form></section>

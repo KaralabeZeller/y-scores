@@ -1,5 +1,6 @@
 """Local pairing registry and upload-only TLS endpoint. No remote dashboard routes."""
 import base64
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ class Registry:
         self.path = directory / 'devices.json'
         self.inbox = inbox
         self.lock = threading.Lock()
+        self.transfers = {}
         self.pending = None
         self.data = json.loads(self.path.read_text()) if self.path.exists() else {'devices': {}, 'external': ''}
         self.local = os.getenv('LAN_ADDRESS', '')
@@ -40,6 +42,8 @@ class Registry:
     def summary(self):
         with self.lock:
             return dict(local=self.local, port=self.port, external=self.data['external'],
+                        transfers=[dict(t, idleSeconds=int(time.monotonic()-t['updated']))
+                                   for t in self.transfers.values()],
                         expires=self.pending[1] if self.pending else 0,
                         devices=[dict(id=k, name=v['name'], since=v['since'])
                                  for k, v in self.data['devices'].items()])
@@ -90,6 +94,20 @@ class Registry:
                 del devices[device]
                 self.update(devices=devices)
 
+    @contextmanager
+    def progress(self, device, session, index, total):
+        key = object()
+        with self.lock:
+            if device not in self.data['devices']:
+                raise PermissionError
+            self.transfers[key] = dict(name=self.data['devices'][device]['name'],
+                session=session, index=index, total=total, received=0, updated=time.monotonic())
+        try:
+            yield key
+        finally:
+            with self.lock:
+                del self.transfers[key]
+
     def receive(self, device, token, stream, length, meta_size, probe=False):
         if not 0 <= meta_size <= 4_000_000 or not meta_size < length <= 2**32:
             raise ValueError
@@ -109,7 +127,8 @@ class Registry:
             session_id = session[:17] + digest(device+session)[:32]
             target = self.inbox / f'{session_id}-{index:08d}'
             meta.update(originalSession=session, session=session_id, companionDevice=device)
-        with tempfile.TemporaryDirectory(dir=self.inbox) as tmp:
+        progress = nullcontext() if probe else self.progress(device, session_id, index, length-meta_size)
+        with tempfile.TemporaryDirectory(dir=self.inbox) as tmp, progress as key:
             video = Path(tmp)/'video.ts'
             remaining = length-meta_size
             with video.open('wb') as out:
@@ -119,6 +138,9 @@ class Registry:
                         raise ValueError
                     out.write(block)
                     remaining -= len(block)
+                    if key is not None:
+                        with self.lock:
+                            self.transfers[key].update(received=out.tell(), updated=time.monotonic())
                 out.flush()
                 os.fsync(out.fileno())
             with video.open('rb') as src:

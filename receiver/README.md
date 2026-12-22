@@ -82,11 +82,23 @@ authorizations remain independent and need separate removal if retiring a Pi.
 
 On the dashboard, expand **Assembly & output**. Complete, in-order parts
 start a growing TS file by default. Download a snapshot while recording.
-After five idle minutes FFmpeg exports a fast-start MP4 and the temporary
+By default, five minutes after the last in-order append, FFmpeg exports
+a fast-start MP4 and the temporary
 TS is removed. Later arrivals start another file. Set 1 to 1440 minutes
 or disable immediate assembly for MP4-only output. Camera reconnects can
 join the open file for the same court and match. Disable joining to keep
 sessions separate. Missing parts block later sequence numbers.
+
+During a Companion upload the green progress bar shows the current segment
+and bytes transferred. Its percentage applies to that segment alone.
+**Received** counts segment folders for that input. **Assembled** counts
+the consecutive parts already appended across its outputs. **Missing**
+counts gaps from zero through the highest segment seen. The receiver
+cannot count parts still on the Pi beyond that point. For example, with
+parts 0, 1 and 4, the dashboard shows 3 received, 2 assembled and 2
+missing. Part 4 stays on disk while the receiver waits for part 2.
+The idle timer keeps running during a gap. Each downloadable file has
+its own row, with input progress shown on the latest file.
 
 Set optional GROWING_DIR and OUTPUT_DIR in .env to choose separate host
 directories. Defaults are growing/ and library/ under RECORDINGS_DIR.
@@ -96,8 +108,42 @@ Allow space for incoming, preview and MP4 at the same time. Rebuild with
 `docker compose up -d --build` when idle.
 
 The receiver checks metadata identity and byte count. MP4 export retries
-recognized audio errors with AAC repair and video packet checks. The Pi
-verifies uploads separately. Check its queue before archiving footage.
+recognized audio errors with AAC repair and video packet checks. If an
+unset sample rate blocks export, the receiver checks every part for audio
+packets. Only when all parts lack audio can it fall back to a video-only
+MP4. It checks the video packet count before publishing that file.
+
+The Pi verifies uploads separately. Updated senders retry the oldest failed
+part after 30 seconds. Repeated failures defer that part for two minutes
+so other uploads can continue. Check the Pi queue before archiving footage.
+
+## Organizing and recovering recordings
+
+Open **Manage** to rename a recording or group it into a collection. Search
+by name, date or recording ID. Names apply to the dashboard and downloads.
+The files on disk retain stable IDs. **Dismiss** hides an entry from the
+main list without stopping uploads or assembly. Use **Dismissed → Manage →
+Restore** to bring it back.
+
+Use **Needs attention → Create partial MP4** to join the available chunks
+in sequence, even when segment zero or intermediate parts are missing.
+For example, segments 8–40 produce a 33-part video starting at segment 8.
+Gaps are skipped without filler, so match timestamps after a gap can shift.
+The separate `.recovered.mp4` file goes into the selected finished MP4
+folder. It includes the selected output's parts plus any pending parts on
+that row at the time of export. Earlier split outputs are separate.
+The normal assembler keeps waiting for missing parts. Rebuild the partial
+MP4 from **Manage** to include late arrivals. Invalid or unreadable files
+can still cause an export to fail.
+
+Delete actions require typing **DELETE**. Wait for transfers and assembly
+to finish. Removing an output leaves its chunks available for manual recovery.
+Deleting source chunks removes their metadata too and can prevent rebuilding
+or completing the recording. Keep a backup first. **Delete everything**
+removes the selected row's outputs and chunks on this PC. These actions
+do not reset the Pi's verified upload queue. Preserve the hidden journals
+when moving the library, including the names and dismissal state in
+`.receiver/catalog.json`.
 
 ## Maintenance and migration
 

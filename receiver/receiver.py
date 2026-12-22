@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import shutil
 import pairing
+from library import Library
+from urllib.parse import quote
 PAIRED = Path("/paired")
 from rolling import Rolling, Settings
 import subprocess
@@ -16,7 +18,6 @@ INBOX = Path('/jail/incoming')
 LIBRARY = Path('/library')
 SESSION = r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}'
 SEGMENT = re.compile(f'({SESSION})-([0-9]{{8}})')
-rows = {}
 updated = 0
 
 
@@ -78,10 +79,26 @@ def video_packets(path):
     return int(result.splitlines()[0])
 
 
-def verify_repair(files, temp):
+def empty_audio(path):
+    # Inspect the entire part. An empty first part says nothing about later audio.
+    result = subprocess.run([
+        'ffprobe','-v','error','-select_streams','a','-count_packets',
+        '-show_entries','stream=nb_read_packets','-of','json',str(path)],
+        check=True, capture_output=True, timeout=7200)
+    if result.stderr:
+        raise ValueError('Cannot safely verify empty audio')
+    return all(s.get('nb_read_packets', 'N/A') in ('N/A', '0')
+               for s in json.loads(result.stdout)['streams'])
+
+
+def verify_video(files, temp):
     count = video_packets(temp)
     if not count or count != sum(video_packets(f) for f in files):
-        raise ValueError('Audio repair changed the video packet count')
+        raise ValueError('Export changed the video packet count')
+
+
+def verify_repair(files, temp):
+    verify_video(files, temp)
     streams = json.loads(subprocess.check_output([
         'ffprobe','-v','error','-show_entries','stream=codec_type,start_time,duration',
         '-of','json',str(temp)], timeout=45))['streams']
@@ -109,15 +126,23 @@ def stitch(files, output, row):
                            check=True, stderr=subprocess.PIPE, timeout=7200)
         except subprocess.CalledProcessError as exc:
             print(output.stem, exc.stderr[-2048:].decode(errors='replace'))
-            if not audio_failure(exc.stderr):
+            unknown_rate = b'sample rate not set' in exc.stderr.lower()
+            if unknown_rate and all(empty_audio(f) for f in files):
+                row.update(state='Exporting video without audio')
+                subprocess.run(command[:-1] + ['-an','-xerror','-c:v','copy'] + target,
+                               check=True, timeout=7200)
+                verify_video(files, temp)
+                row.update(videoOnly=True)
+            elif unknown_rate or audio_failure(exc.stderr):
+                row.update(state='Repairing audio')
+                print(output.stem, 'Retrying with AAC audio repair')
+                subprocess.run(command + ['0:a:0','-c:v','copy','-c:a','aac','-b:a','160k',
+                                          '-af','aresample=async=1'] + target,
+                               check=True, timeout=7200)
+                verify_repair(files, temp)
+                repaired = True
+            else:
                 raise
-            row.update(state='Repairing audio')
-            print(output.stem, 'Retrying with AAC audio repair')
-            subprocess.run(command + ['0:a:0','-c:v','copy','-c:a','aac','-b:a','160k',
-                                      '-af','aresample=async=1'] + target,
-                           check=True, timeout=7200)
-            verify_repair(files, temp)
-            repaired = True
         duration = float(subprocess.check_output(['ffprobe','-v','error','-show_entries','format=duration',
                          '-of','csv=p=0',str(temp)], timeout=45))
         if not duration > 0:
@@ -169,12 +194,10 @@ class Assembler:
 
 
 def scan():
-    global rows, updated
-    assembler = Rolling(settings, INBOX, inspect_one, stitch)
-    assembler.paired = PAIRED
+    global updated
     while True:
         try:
-            rows = assembler.scan(inventory(INBOX) | inventory(PAIRED))
+            catalog.scan()
             updated = time.time()
         except OSError as exc:
             print('Receiver storage unavailable', exc, flush=True)
@@ -187,7 +210,7 @@ class Dashboard(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        if self.path not in ('/api/settings','/api/invite','/api/revoke'):
+        if self.path not in ('/api/settings','/api/invite','/api/revoke','/api/recording'):
             return self.send_error(404)
         if self.headers.get('Host','').split(':')[0] not in ('localhost','127.0.0.1'):
             return self.send_error(403)
@@ -214,7 +237,18 @@ class Dashboard(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if self.path == '/api/revoke':
+            if self.path == '/api/recording':
+                try:
+                    catalog.action(data, lambda: {t['session'] for t in registry.summary()['transfers']})
+                except (ValueError,OSError) as exc:
+                    message = str(exc) if isinstance(exc,ValueError) else 'File operation failed. Check permissions and disk space.'
+                    body = json.dumps(dict(error=message)).encode()
+                    self.send_response(409)
+                    self.send_header('Content-Type','application/json')
+                    self.send_header('Content-Length',str(len(body)))
+                    self.end_headers()
+                    return self.wfile.write(body)
+            elif self.path == '/api/revoke':
                 registry.revoke(data.get('device'))
             else:
                 settings.save(data)
@@ -232,14 +266,16 @@ class Dashboard(BaseHTTPRequestHandler):
         elif self.path == '/api/status':
             if not worker.is_alive() or sshd.poll() is not None:
                 return self.send_error(503)
-            body = json.dumps(dict(sessions=sorted(rows.values(),key=lambda x:x['session'],reverse=True),
+            body = json.dumps(dict(sessions=sorted(catalog.rows.values(),key=lambda x:x['session'],reverse=True),
                                    connection=registry.summary(), free=shutil.disk_usage(LIBRARY).free, updated=updated, settings=settings.value,
                                    roots=dict(live=os.getenv('LIVE_ROOT','/growing'),
                                               final=os.getenv('FINAL_ROOT','/library')))).encode()
             mime = 'application/json'
-        elif re.fullmatch('/files/'+SESSION+r'(?:-\d{8})?\.(?:mp4|ts)', self.path):
+        elif re.fullmatch('/files/'+SESSION+r'(?:-\d{8})?\.(?:recovered\.mp4|mp4|ts)', self.path):
             filename = self.path.split('/')[-1]
-            row = rows.get(Path(filename).stem, {})
+            parent = catalog.rows.get(filename.split('.')[0], {})
+            partial = filename.endswith('.recovered.mp4')
+            row = parent.get('recovery',{}) if partial else parent
             if row.get('file') != filename:
                 return self.send_error(404)
             path = Path(row['location'])
@@ -253,7 +289,11 @@ class Dashboard(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header('Content-Type','video/mp2t' if path.suffix == '.ts' else 'video/mp4')
                 self.send_header('Content-Length',str(left))
-                self.send_header('Content-Disposition','attachment; filename="'+path.name+'"')
+                header = 'attachment; filename="'+path.name+'"'
+                if parent.get('title'):
+                    title = re.sub(r'[<>:"/\\|?*]', '_', parent['title'])
+                    header += "; filename*=UTF-8''"+quote(title+(' - partial' if partial else '')+path.suffix)
+                self.send_header('Content-Disposition',header)
                 self.send_header('Cache-Control','no-store')
                 self.end_headers()
                 while left:
@@ -281,6 +321,9 @@ if __name__ == '__main__':
     registry = pairing.serve(Path('/keys/companion'), PAIRED)
     proxy = subprocess.Popen(['haproxy','-db','-f','/app/haproxy.cfg'])
     settings = Settings(LIBRARY, Path("/growing"))
+    assembler = Rolling(settings, INBOX, inspect_one, stitch)
+    assembler.paired = PAIRED
+    catalog = Library(assembler,lambda: inventory(INBOX) | inventory(PAIRED))
     worker = threading.Thread(target=scan, daemon=True)
     worker.start()
     server = ThreadingHTTPServer(('0.0.0.0',8080), Dashboard)

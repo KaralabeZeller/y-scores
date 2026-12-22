@@ -4,7 +4,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && useradd --uid 10001 --home-dir /incoming --shell /usr/sbin/nologin --password '*' uploader \
     && useradd --uid 10002 --home-dir /library --shell /usr/sbin/nologin editor
 WORKDIR /app
-COPY pairing.py haproxy.cfg sshd_config start.sh receiver.py rolling.py dashboard.html ./
+COPY pairing.py haproxy.cfg sshd_config start.sh receiver.py rolling.py library.py dashboard.html ./
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 EXPOSE 2222 8080
 ENTRYPOINT ["/bin/sh","/app/start.sh"]

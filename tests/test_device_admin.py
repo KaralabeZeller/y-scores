@@ -85,6 +85,43 @@ class AdminTests(unittest.TestCase):
         with self.request('/api/login',{'pin':'123456'}) as response:
             self.csrf=json.load(response)['csrfToken']
             return response.headers['Set-Cookie'].split(';')[0]
+    def test_change_pin_persists_and_revokes_sessions(self):
+        first=self.login()
+        cookie=self.login()
+        for current,new in [('123455','123457'),('123456','123456'),('123456','12345x')]:
+            with self.assertRaises(HTTPError) as error:
+                self.request('/api/admin-pin',dict(current=current,new=new),cookie)
+            self.assertEqual(error.exception.code,400)
+            error.exception.close()
+        with self.request('/api/admin-pin',dict(current='123456',new='012345'),cookie) as response:
+            self.assertTrue(json.load(response)['ok'])
+        for header in (first,cookie):
+            self.assertFalse(self.server.auth.csrf(header))
+        restored=Auth(Path(self.tmp.name)/'pin.txt')
+        with self.assertRaises(ValueError):
+            restored.login('123456','test')
+        self.assertTrue(restored.login('012345','test'))
+
+    def test_saved_source_requires_explicit_authenticated_request(self):
+        self.server.device.path=Path(self.tmp.name)/'config.json'
+        url='rtsp://user:secret@camera:8554/private?key=hidden'
+        (self.server.device.path.parent/'video-settings.json').write_text(json.dumps(
+            dict(source=url,revision='r1')))
+        cookie=self.login()
+        with self.request('/api/video',cookie=cookie) as response:
+            data=json.load(response)
+            self.assertEqual(data['settings']['sourceEndpoint'],'rtsp://camera:8554')
+            self.assertNotIn('secret',json.dumps(data))
+            self.assertNotIn('private?',json.dumps(data))
+        with self.request('/api/video/source',dict(revision='r1'),cookie) as response:
+            self.assertEqual(json.load(response)['source'],url)
+            self.assertEqual(response.headers['Cache-Control'],'no-store')
+        self.csrf=''
+        with self.assertRaises(HTTPError) as error:
+            self.request('/api/video/source',dict(revision='r1'),cookie)
+        self.assertEqual(error.exception.code,403)
+        error.exception.close()
+
     def test_authenticated_mutations_require_csrf(self):
         cookie=self.login(); self.csrf=''
         with self.assertRaises(HTTPError) as error: self.request('/api/config',DEFAULTS,cookie)
