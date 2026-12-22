@@ -45,6 +45,21 @@ class PairingTests(unittest.TestCase):
         restored.authorize(b['device'],b['token'])
         self.assertNotIn(b['token'],self.reg.path.read_text())
 
+    def test_progress_during_transfer_and_on_disconnect(self):
+        peer = self.reg.enroll(self.invite(),'Court 1')
+        meta = json.dumps(dict(session='20261215T010203Z-'+'b'*32,sequence=26,bytes=10)).encode()
+        observed = []
+        class Stream(io.BytesIO):
+            def read(stream, size):
+                observed.extend(self.reg.summary()['transfers'])
+                return super().read(size)
+        with self.assertRaises(ValueError):
+            self.reg.receive(peer['device'],peer['token'],Stream(meta+b'123'),len(meta)+10,len(meta))
+        self.assertEqual([x['received'] for x in observed],[0,3])
+        self.assertEqual(observed[-1]['index'],26)
+        self.assertEqual(observed[-1]['total'],10)
+        self.assertEqual(self.reg.summary()['transfers'],[])
+
     def test_partial_upload_duplicate_and_separate_devices(self):
         meta = json.dumps(dict(session='20261215T010203Z-'+'b'*32,sequence=0,bytes=3)).encode()
         def send(peer,content):

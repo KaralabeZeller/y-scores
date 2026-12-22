@@ -128,6 +128,28 @@ class RecorderTests(unittest.TestCase):
         (self.root / 'one.ready').rename(self.root / 'one.verified')
         self.assertEqual(video.queue_counts(self.root), dict(pending=1, verified=2))
 
+    def test_retry_uses_oldest_remaining_folder(self):
+        for n in range(6):
+            (self.root / f'{n}.ready').mkdir()
+        calls = []
+        class Stop:
+            def is_set(self):
+                return len(calls) >= 6
+            def wait(self, seconds):
+                return False
+        def send(folder, *args):
+            calls.append(folder.stem)
+            if folder.stem == '2':
+                raise OSError('temporary disconnect')
+            folder.rename(folder.with_suffix('.verified'))
+        config = dict(revision=1,destination='test',provider='rclone',limit='')
+        with patch.object(video,'settings',return_value=config), patch.object(
+                video,'upload_target',return_value=('test',{})), patch.object(
+                video,'transfer',side_effect=send):
+            video.uploads(self.root, Stop(), {})
+        self.assertEqual(calls, ['0','1','2','2','3','4'])
+        self.assertTrue((self.root/'2.ready').exists())
+
     def test_automatic(self):
         local = dict(mode='manual', started=True, running=False)
         self.assertTrue(video.wanted('match', local))

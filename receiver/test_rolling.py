@@ -7,6 +7,7 @@ import unittest
 
 from receiver import inspect_one, inventory, stitch, video_packets
 from rolling import Rolling, Settings
+from library import Library
 
 
 class RollingTest(unittest.TestCase):
@@ -36,6 +37,109 @@ class RollingTest(unittest.TestCase):
 
     def scan(self):
         return self.worker.scan(inventory(self.inbox))
+
+    def library(self):
+        self.catalog = Library(self.worker,lambda: inventory(self.inbox))
+        self.catalog.scan()
+
+    def act(self,action,active=set,**values):
+        name=self.session
+        self.catalog.action(dict(session=name,action=action,
+            version=self.catalog.rows[name]['version'],**values),active)
+
+    def test_manage_partial_and_late_arrival(self):
+        self.part(8,b'first')
+        self.part(10,b'last')
+        self.library()
+        self.act('edit',title='Mexico final',collection='Court 1')
+        self.act('dismiss')
+        self.restart()
+        self.library()
+        row=self.catalog.rows[self.session]
+        self.assertTrue(row['dismissed'])
+        self.assertEqual(row['title'],'Mexico final')
+        self.assertEqual(row['inputs'][0]['gaps'],'0–7, 9')
+        self.act('restore')
+        def fake(files,path,status):
+            path.write_bytes(b''.join(p.read_bytes() for p in files))
+            return 6,False
+        self.worker.stitch=fake
+        self.act('recover')
+        self.worker.pool.shutdown()
+        self.catalog.scan()
+        path=Path(self.catalog.rows[self.session]['recovery']['location'])
+        self.assertEqual(path.read_bytes(),b'firstlast')
+        self.assertEqual(self.worker.next.get(self.session,0),0)
+        self.part(0)
+        self.catalog.scan()
+        self.assertEqual(self.catalog.rows[self.session]['count'],1)
+        self.assertTrue(path.exists())
+        with self.assertRaises(ValueError):
+            self.act('all',confirm='DELETE')
+
+    def test_delete_stale_confirm_active_and_unknown_files(self):
+        part=self.part(2)
+        self.library()
+        with self.assertRaises(ValueError):
+            self.act('all')
+        with self.assertRaises(ValueError):
+            self.act('chunks',lambda:{self.session},confirm='DELETE')
+        self.part(3)
+        with self.assertRaises(ValueError):
+            self.act('chunks',confirm='DELETE')
+        (part/'notes').write_bytes(b'extra')
+        with self.assertRaises(ValueError):
+            self.act('all',confirm='DELETE')
+        self.assertTrue((part/'video.ts').exists())
+        (part/'notes').unlink()
+        self.act('chunks',confirm='DELETE')
+        self.assertEqual(self.catalog.rows,{})
+
+    def test_output_deletion_persists_without_reassembly(self):
+        part=self.part(0)
+        output=self.root/'mp4'/(self.session+'.mp4')
+        output.write_bytes(b'old')
+        output.with_suffix('.json').write_text(json.dumps(dict(signature=[[4,1,1]],duration=4,bytes=3)))
+        self.library()
+        self.act('output',confirm='DELETE')
+        self.assertFalse(output.exists())
+        self.assertTrue(part.exists())
+        self.restart()
+        self.library()
+        self.assertEqual(self.catalog.rows[self.session]['state'],'Output deleted')
+        self.act('all',confirm='DELETE')
+        self.assertFalse(part.exists())
+        self.assertEqual(self.catalog.rows,{})
+
+    def test_clear_sources_keeps_ready_file(self):
+        self.part(0)
+        output=self.root/'mp4'/(self.session+'.mp4')
+        output.write_bytes(b'old')
+        output.with_suffix('.json').write_text(json.dumps(dict(signature=[[4,1,1]],duration=4,bytes=3)))
+        self.library()
+        self.act('chunks',confirm='DELETE')
+        self.assertEqual(self.catalog.rows[self.session]['state'],'Ready')
+        self.assertEqual(output.read_bytes(),b'old')
+        self.assertFalse(inventory(self.inbox))
+
+    def test_partial_survives_chunk_removal_and_can_be_deleted(self):
+        self.part(8)
+        self.library()
+        def fake(files,path,status):
+            path.write_bytes(b'partial')
+            return 3,False
+        self.worker.stitch=fake
+        self.act('recover')
+        self.worker.pool.shutdown()
+        self.catalog.scan()
+        self.act('chunks',confirm='DELETE')
+        self.restart()
+        self.library()
+        path=Path(self.catalog.rows[self.session]['recovery']['location'])
+        self.assertEqual(path.read_bytes(),b'partial')
+        self.act('partial',confirm='DELETE')
+        self.assertFalse(path.exists())
+        self.assertFalse(self.catalog.rows)
 
     def test_prefix_partial_gap_restart_and_retry(self):
         self.part(0)
@@ -84,9 +188,21 @@ class RollingTest(unittest.TestCase):
         rows = self.scan()
         self.assertEqual(rows[self.session]['count'], 1)
         self.assertEqual(rows[other]['count'], 1)
-        self.assertEqual(rows[self.session+'-pending']['state'], 'Waiting for segment 1')
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[self.session]['inputs'], [dict(session=self.session,
+            received=2, assembled=1, missing=1, highest=2, waiting='Waiting for segment 1')])
         self.part(1)
-        self.assertEqual(self.scan()[self.session]['count'], 3)
+        row = self.scan()[self.session]
+        self.assertEqual(row['count'], 3)
+        self.assertIsNone(row['inputs'][0]['waiting'])
+
+    def test_gap_before_first_segment(self):
+        self.part(8)
+        self.part(9)
+        row = self.scan()[self.session]
+        self.assertEqual(row['state'], 'Waiting for segment 0')
+        self.assertEqual(row['inputs'][0]['received'], 2)
+        self.assertEqual(row['inputs'][0]['missing'], 8)
 
     def test_reject_unsafe_settings(self):
         for name in ['../bad','/tmp','D:/test','a\\b','test/..','CON','file.']:

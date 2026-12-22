@@ -700,6 +700,19 @@ The pairing PIN is temporary and separate from the local admin PIN. The first
 signed-in account redeeming it becomes the owner. Restart or a lost claim response
 requires a new PIN; the device secret is never sent to the local browser.
 
+To change the local PIN, open **Device → Change admin PIN**, enter the
+current PIN and repeat the new six-digit PIN. This signs out every browser
+on the scoreboard. On a private computer you can use the browser password
+manager if it offers to save the PIN for this address. The admin page
+uses HTTP, so only use it on a trusted network.
+
+In **Video**, the saved camera host and port are visible. **Show full URL
+and credentials** reveals the path, query and any embedded password for
+30 seconds. Choose **Replace URL** while it is visible to edit the existing
+address, or start with an empty field while it is hidden. **Keep saved URL**
+cancels the edit. Save video settings to apply changes. Windows share
+passwords and Google private keys can be replaced without displaying them.
+
 The advanced UUID field is editable until the first identity save, then locked.
 Renaming changes the metadata revision. The protected, versioned
 `/var/lib/y-scores/device-identity.json` stores identity and the random device

@@ -198,6 +198,8 @@ class Rolling:
         now, options = self.clock(), self.settings.value
         timeout = options['idleMinutes']*60
         rows = {}
+        waiting = {}
+        latest = {}
         for name, rec in list(self.records.items()):
             if not rec['closed'] and now-rec['last'] >= timeout:
                 self.save(dict(rec, closed=True))
@@ -216,17 +218,24 @@ class Rolling:
                     index += 1
             except (ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
                 msg = 'Waiting for metadata' if isinstance(exc, json.JSONDecodeError) else str(exc)
-                rows[session+'-pending'] = dict(session=session, count=0, state=msg)
+                waiting[session] = msg
         for name, rec in list(self.records.items()):
             row = dict(session=name, count=len(rec['parts']), bytes=sum(p[2][0] for p in rec['parts']))
             rows[name] = row
+            for session, index, _ in rec['parts']:
+                if index + 1 == self.next.get(session):
+                    latest[session] = row
             try:
+                if rec.get('removed'):
+                    row.update(state='Output deleted',count=0,bytes=0)
+                    continue
                 if name in self.jobs:
                     job, status = self.jobs[name]
                     if job.done():
                         del self.jobs[name]
                         duration, repaired = job.result()
-                        rec = dict(rec, ready=True, duration=duration, audioRepaired=repaired)
+                        rec = dict(rec, ready=True, duration=duration, audioRepaired=repaired,
+                                   videoOnly=status.get('videoOnly', False))
                         self.save(rec)
                         if rec['early']:
                             self.path(rec, True).unlink(missing_ok=True)
@@ -235,7 +244,8 @@ class Rolling:
                 if rec['ready']:
                     if not self.path(rec).is_file():
                         raise ValueError('MP4 missing — check output folder')
-                    row.update(state='Ready', duration=rec['duration'], audioRepaired=rec['audioRepaired'])
+                    row.update(state='Ready', duration=rec['duration'], audioRepaired=rec['audioRepaired'],
+                               videoOnly=rec.get('videoOnly', False))
                 elif not rec['closed']:
                     row.update(state='Growing' if rec['early'] else 'Waiting',
                                remaining=max(0, round(timeout-(self.clock()-rec['last']))))
@@ -257,4 +267,15 @@ class Rolling:
                 print(name, exc, flush=True)
                 self.errors[name] = now+60
                 row.update(state='Check output or source — see logs')
+        # Keep each downloadable output, attaching input progress to the last
+        # output for that session. A reconnect can share one output.
+        for session, parts in groups.items():
+            row = latest.get(session)
+            if row is None:
+                row = rows.setdefault(session, dict(session=session, count=0,
+                                      state=waiting.get(session, 'Waiting')))
+            row.setdefault('inputs', []).append(dict(
+                session=session, received=len(parts), assembled=self.next.get(session, 0),
+                missing=max(parts)+1-len(parts), highest=max(parts),
+                waiting=waiting.get(session)))
         return rows

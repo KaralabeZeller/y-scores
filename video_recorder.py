@@ -46,7 +46,17 @@ def settings(state):
 
 
 def public_settings(config):
+    endpoint = ''
+    try:
+        url = urlsplit(config['source'])
+        if url.scheme in ('rtmp','rtsp') and url.hostname:
+            host = f'[{url.hostname}]' if ':' in url.hostname else url.hostname
+            endpoint = f'{url.scheme}://{host}' + (f':{url.port}' if url.port else '')
+    except ValueError:
+        pass
     return dict({k: config[k] for k in ('court', 'limit', 'listen', 'provider', 'destination', 'revision')},
+                sourceEndpoint=endpoint, hasPassword=bool(config.get('smbPass')),
+                keyAccount=(config.get('key') or {}).get('client_email',''),
                 receiver=companion.public(config.get("receiver")),
                 smbHost=config.get('smbHost', ''), smbUser=config.get('smbUser', ''),
                 hasSource=bool(config['source']), hasKey=bool(config.get('key')))
@@ -442,7 +452,8 @@ def test_delivery(state, data, action):
 
 
 def uploads(root, stop, report):
-    next_folder = 0
+    failures = {}
+    revision = None
     while not stop.is_set():
         pending = sorted(root.glob('*.ready'))
         config = settings(STATE)
@@ -452,10 +463,16 @@ def uploads(root, stop, report):
             report.update(uploadError=False, retryAt=None)
             stop.wait(3)
             continue
-        next_folder %= len(pending)
-        for folder in pending[next_folder:] + pending[:next_folder]:
+        if revision != config['revision']:
+            failures.clear()
+            revision = config['revision']
+        # A successful upload removes a folder from pending. Never carry a
+        # numeric cursor across scans. Retry the oldest gap before newer parts.
+        for folder in pending:
             if stop.is_set() or settings(STATE)['revision'] != config['revision']:
                 break
+            if failures.get(folder, (0, 0))[1] > time.monotonic():
+                continue
             report.update(uploading=True, segment=folder.stem, uploadError=False, retryAt=None,
                           target=config['destination'])
             try:
@@ -464,14 +481,22 @@ def uploads(root, stop, report):
                     folder.rename(folder.with_suffix('.verified'))
                 else:
                     transfer(folder, remote, config['limit'], report, env)
-                report.update(lastVerified=time.time())
+                failures.pop(folder, None)
+                report.update(lastVerified=time.time(), deliveryError='')
+                if failures:
+                    break  # Recheck older gaps after each completed transfer.
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
                 report.update(deliveryError=str(exc) if isinstance(exc,ValueError) else '',uploadError=True, uploading=False, retryAt=time.time() + 30)
-                next_folder = pending.index(folder) + 1
+                attempts = failures.get(folder, (0, 0))[0] + 1
+                # A permanently bad part must not block all other recordings.
+                failures[folder] = (attempts, time.monotonic() + (120 if attempts >= 2 else 0))
                 for _ in range(30):
                     if stop.wait(1) or settings(STATE)['revision'] != config['revision']:
                         break
                 break
+        else:
+            if failures:
+                stop.wait(1)
 
 
 def queue_counts(root):
