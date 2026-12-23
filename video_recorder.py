@@ -1,6 +1,7 @@
 """Optional single-camera recorder. Only small JSON messages cross into the admin."""
 import companion
 import csv
+import hashlib
 from urllib.parse import urlsplit
 import json
 import os
@@ -45,6 +46,38 @@ def settings(state):
                 provider='existing' if remote else 'local', destination=remote, revision='') | saved
 
 
+def usb_source(source):
+    return bool(re.fullmatch(r'/dev/(?:video[0-9]+|v4l/by-path/[A-Za-z0-9_.:+-]+-usb-[A-Za-z0-9_.:+-]+-video-index0)', source))
+
+
+def usb_cameras(sysfs=Path('/sys/class/video4linux'), dev=Path('/dev')):
+    """Prefer a stable USB port over kernel enumeration. Skip UVC metadata nodes."""
+    aliases = {}
+    for link in (dev / 'v4l/by-path').glob('*-usb-*-video-index0'):
+        try:
+            source = '/dev/v4l/by-path/' + link.name
+            if usb_source(source):
+                aliases[link.resolve(strict=True)] = source
+        except (OSError, RuntimeError):
+            continue
+    cameras = []
+    for entry in sorted(sysfs.glob('video[0-9]*')):
+        try:
+            if (entry / 'device/driver').resolve(strict=True).name != 'uvcvideo':
+                continue
+            if (entry / 'index').read_text().strip() != '0':
+                continue
+            node = dev / entry.name
+            if not os.access(node, os.R_OK | os.W_OK):
+                continue
+            name = (entry / 'name').read_text(errors='replace').strip()
+            cameras.append(dict(source=aliases.get(node, '/dev/' + entry.name),
+                                label=f'{name} ({entry.name})'))
+        except (OSError, RuntimeError):
+            continue  # Unplugged during discovery.
+    return cameras
+
+
 def public_settings(config):
     endpoint = ''
     try:
@@ -57,6 +90,7 @@ def public_settings(config):
     return dict({k: config[k] for k in ('court', 'limit', 'listen', 'provider', 'destination', 'revision')},
                 sourceEndpoint=endpoint, hasPassword=bool(config.get('smbPass')),
                 keyAccount=(config.get('key') or {}).get('client_email',''),
+                usbDevice=config['source'] if usb_source(config['source']) else '',
                 receiver=companion.public(config.get("receiver")),
                 smbHost=config.get('smbHost', ''), smbUser=config.get('smbUser', ''),
                 hasSource=bool(config['source']), hasKey=bool(config.get('key')))
@@ -101,11 +135,11 @@ def validate_settings(state, data):
     if 'source' in config:
         try:
             url = urlsplit(config['source'])
-            if not url.hostname or url.port == 0:
+            if not usb_source(config['source']) and (not url.hostname or url.port == 0):
                 raise ValueError
             command(config['source'], config['listen'])
         except ValueError:
-            raise ValueError('Use RTSP or RTMP. Push requires RTMP.') from None
+            raise ValueError('Use a USB webcam, RTSP or RTMP. Push requires RTMP.') from None
     elif not current['hasSource'] or config['listen'] != current['listen']:
         raise ValueError('Enter the camera URL')
     if len(config['court']) > 64 or not re.fullmatch(r'[1-9][0-9]{0,5}[kKmM]', config['limit']):
@@ -245,14 +279,19 @@ def wanted(mode, context):
 
 
 def command(source, listen, seconds=60):
-    if source.startswith('rtsp://') and not listen:
+    output = ['-map', '0:a:0?', '-c', 'copy']
+    if usb_source(source) and not listen:
+        options = ['-f', 'v4l2']
+        output = ['-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+                  '-crf', '23', '-force_key_frames', f'expr:gte(t,n_forced*{seconds})']
+    elif source.startswith('rtsp://') and not listen:
         options = ['-rtsp_transport', 'tcp']
     elif source.startswith('rtmp://'):
         options = ['-listen', '1'] if listen else []
     else:
-        raise ValueError('Expected RTSP pull or RTMP pull/listen')
+        raise ValueError('Expected USB webcam, RTSP pull or RTMP pull/listen')
     return ['ffmpeg', '-nostdin', '-loglevel', 'error', *options, '-i', source,
-            '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-f', 'segment',
+            '-map', '0:v:0', *output, '-f', 'segment',
             '-segment_format', 'mpegts', '-segment_time', str(seconds),
             '-segment_list', 'closed.csv', '-segment_list_type', 'csv', '%08d.ts']
 
@@ -451,6 +490,95 @@ def test_delivery(state, data, action):
     return {'ok': True}
 
 
+QUEUE_LOCK = threading.Lock()
+WORKER_ID = uuid4().hex
+SCOPES = ('verified', 'pending', 'all')
+
+
+def request_cleanup(data):
+    """The admin can write to runtime, but only the worker owns recording storage."""
+    scope = data.get('scope')
+    status = read_json(RUNTIME / 'video-status.json')
+    path = RUNTIME / 'cleanup.json'
+    if scope not in SCOPES or data.get('confirm') is not True:
+        raise ValueError('Confirm a valid cleanup selection.')
+    preview = status.get('cleanup', {}).get(scope)
+    if not preview or not preview['count'] or not 0 <= time.time() - status['at'] < 15:
+        raise ValueError('Refresh Video and check the recording service.')
+    if data.get('token') != preview['token'] or path.exists():
+        raise ValueError('Recording list changed or cleanup in progress. Refresh and retry.')
+    job = dict(id=uuid4().hex, scope=scope, token=preview['token'], at=time.time())
+    write_json(path, job)
+    return {'id': job['id']}
+
+
+def inventory(root, session, report):
+    groups = {scope: [] for scope in SCOPES}
+    for folder in root.iterdir():
+        kind = {'.verified': 'verified', '.ready': 'pending'}.get(folder.suffix)
+        if not kind or (session and folder.stem.startswith(session + '-')):
+            continue
+        if report.get('uploading') and folder.stem == report.get('segment'):
+            continue
+        if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}-[0-9]{8}', folder.stem):
+            continue
+        try:
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            files = list(folder.iterdir())
+            if {p.name for p in files} != {'metadata.json', 'video.ts'}:
+                continue
+            if any(p.is_symlink() or not p.is_file() for p in files):
+                continue
+            item = (folder, sum(p.stat().st_size for p in files))
+        except OSError:
+            continue
+        groups[kind].append(item)
+        groups['all'].append(item)
+    preview = {}
+    for key, items in groups.items():
+        digest = hashlib.sha256((WORKER_ID + key).encode())
+        for folder, size in sorted(items):
+            digest.update(f'{folder.name}:{size};'.encode())
+        preview[key] = dict(count=len(items), bytes=sum(size for _, size in items),
+                            token=digest.hexdigest())
+    return preview, groups
+
+
+def process_cleanup(root, session, report):
+    path = RUNTIME / 'cleanup.json'
+    job = read_json(path)
+    scope = job.get('scope')
+    result = dict(id=job.get('id'), removed=0, failed=0, stale=True)
+    try:
+        if scope not in SCOPES or not 0 <= time.time() - job.get('at', 0) < 30:
+            return
+        preview, groups = inventory(root, session, report)
+        if preview[scope]['token'] != job.get('token'):
+            return
+        result['stale'] = False
+        for folder, _ in groups[scope]:
+            try:
+                # Never race a transfer, including one started after the preview.
+                with QUEUE_LOCK:
+                    if report.get('uploading') and folder.stem == report.get('segment'):
+                        result['failed'] += 1
+                        continue
+                    if folder.is_symlink():
+                        raise OSError('Unexpected link')
+                    retired = folder.with_suffix('.deleting')
+                    folder.rename(retired)
+                (retired / 'video.ts').unlink()
+                (retired / 'metadata.json').unlink()
+                retired.rmdir()
+                result['removed'] += 1
+            except OSError:
+                result['failed'] += 1
+    finally:
+        report['cleanupResult'] = result
+        path.unlink(missing_ok=True)
+
+
 def uploads(root, stop, report):
     failures = {}
     revision = None
@@ -473,8 +601,11 @@ def uploads(root, stop, report):
                 break
             if failures.get(folder, (0, 0))[1] > time.monotonic():
                 continue
-            report.update(uploading=True, segment=folder.stem, uploadError=False, retryAt=None,
-                          target=config['destination'])
+            with QUEUE_LOCK:
+                if not folder.is_dir() or folder.is_symlink():
+                    continue
+                report.update(uploading=True, segment=folder.stem, uploadError=False, retryAt=None,
+                              target=config['destination'])
             try:
                 if config['provider']=='companion':
                     companion.request(config['receiver'],'part',folder=folder,limit=config['limit'],report=report)
@@ -522,7 +653,7 @@ def main():
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     report = {}
-    next_scan = 0
+    next_scan = next_inventory = 0
     camera = None
     root = DISK / 'recordings'
     capture = uploader = None
@@ -544,9 +675,16 @@ def main():
                 uploader = threading.Thread(target=uploads, daemon=True, args=(
                     root, stop, report))
                 uploader.start()
+            session = capture.folder.stem if capture else None
+            if (RUNTIME / 'cleanup.json').exists():
+                process_cleanup(root, session, report)
+                next_scan = next_inventory = 0
             if time.monotonic() >= next_scan:
                 report.update(queue_counts(root))
                 next_scan = time.monotonic() + 3
+            if time.monotonic() >= next_inventory:
+                report['cleanup'], _ = inventory(root, session, report)
+                next_inventory = time.monotonic() + 10
             usage = shutil.disk_usage(root)
             free = usage.free
             current = (config['source'], config['listen'], config['court'])
@@ -575,7 +713,10 @@ def main():
                 capture.close()
                 capture = None
                 retry = time.monotonic() + (5 if run else 0)
-            if run and not capture and time.monotonic() >= retry:
+            cameras = usb_cameras()
+            available = not usb_source(config['source']) or any(
+                camera['source'] == config['source'] for camera in cameras)
+            if run and available and not capture and time.monotonic() >= retry:
                 capture = Capture(root, command(config['source'], config['listen']), context, config['court'])
             state = 'low' if low else 'idle'
             if not config['source']:
@@ -583,7 +724,7 @@ def main():
             if run:
                 state = 'recording' if capture and capture.last_bytes else 'waiting'
             write_json(RUNTIME / 'video-status.json', dict(report, at=time.time(), state=state, free=free, companionReady=True,
-                       systemDisk=DISK == SYSTEM_DISK, reserve=reserve, active=active, total=usage.total, match=context.get('matchId') or context.get('localGameId'),
+                       usbCameras=cameras, systemDisk=DISK == SYSTEM_DISK, reserve=reserve, active=active, total=usage.total, match=context.get('matchId') or context.get('localGameId'),
                        startedAt=capture.metadata.get('firstDataAt') if capture else None,
                        captured=capture.last_bytes if capture else 0, segments=capture.segments if capture else 0,
                        session=capture.folder.stem if capture else None))

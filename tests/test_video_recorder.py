@@ -160,6 +160,101 @@ class RecorderTests(unittest.TestCase):
         self.assertFalse(video.wanted('off', local))
         self.assertTrue(video.wanted('continuous', {}))
 
+    def segment(self, number, suffix='ready', session=None, root=None):
+        session = session or '20261221T080000Z-' + 'a'*32
+        folder = (root or self.root) / f'{session}-{number:08d}.{suffix}'
+        folder.mkdir()
+        (folder/'metadata.json').write_bytes(b'{}')
+        (folder/'video.ts').write_bytes(b'video')
+        return folder
+
+    def test_cleanup_scopes(self):
+        for scope in video.SCOPES:
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                ready = self.segment(1, root=root)
+                verified = self.segment(2, 'verified', root=root)
+                live = '20261221T090000Z-' + 'b'*32
+                protected = [self.segment(3, root=root), self.segment(4, session=live, root=root),
+                             self.segment(5, 'part', root=root)]
+                report = dict(uploading=True, segment=protected[0].stem)
+                preview, _ = video.inventory(root, live, report)
+                self.assertEqual(preview['all']['bytes'], 14)
+                video.write_json(self.root/'video-status.json', dict(at=time.time(), cleanup=preview))
+                job = video.request_cleanup(dict(scope=scope, token=preview[scope]['token'], confirm=True))
+                video.process_cleanup(root, live, report)
+                self.assertEqual(report['cleanupResult']['id'], job['id'])
+                self.assertEqual(report['cleanupResult']['removed'], preview[scope]['count'])
+                self.assertEqual(ready.exists(), scope=='verified')
+                self.assertEqual(verified.exists(), scope=='pending')
+                self.assertTrue(all((p/'video.ts').exists() for p in protected))
+
+    def test_cleanup_rejects_unconfirmed_stale_and_unrelated_files(self):
+        first = self.segment(1)
+        extra = self.segment(2)
+        (extra/'keep.txt').touch()
+        preview, _ = video.inventory(self.root, None, {})
+        self.assertEqual(preview['all']['count'], 1)
+        video.write_json(self.root/'video-status.json', dict(at=time.time(), cleanup=preview))
+        data = dict(scope='all', token=preview['all']['token'])
+        with self.assertRaises(ValueError):
+            video.request_cleanup(data)
+        video.request_cleanup(dict(data, confirm=True))
+        second = self.segment(3)
+        report = {}
+        video.process_cleanup(self.root, None, report)
+        self.assertTrue(report['cleanupResult']['stale'])
+        self.assertTrue(all(p.exists() for p in (first, second, extra)))
+
+    def test_usb_settings_and_network_switch(self):
+        source = '/dev/v4l/by-path/platform-xhci.0-usb-0:1.2:1.0-video-index0'
+        data = dict(revision='', source=source, court='main', provider='local', limit='1M')
+        saved = video.save_settings(self.root, data)['settings']
+        self.assertEqual(saved['usbDevice'], source)
+        self.assertFalse(saved['listen'])
+        args = video.command(source, False)
+        self.assertEqual(args[args.index('-i')-2:args.index('-i')+2], ['-f','v4l2','-i',source])
+        self.assertIn('libx264', args)
+        for bad in ('/dev/video0/../passwd', '/dev/video0?raw', '/dev/sda', '/tmp/video0'):
+            with self.assertRaises(ValueError):
+                video.save_settings(self.root, dict(saved, source=bad))
+        with self.assertRaises(ValueError):
+            video.save_settings(self.root, dict(saved, source=source, listen=True))
+        switched = video.save_settings(self.root, dict(saved, source='rtsp://secret@host/video'))
+        self.assertEqual(switched['settings']['usbDevice'], '')
+        self.assertNotIn('secret', json.dumps(switched))
+
+    def test_usb_discovery(self):
+        sysfs, dev = self.root/'sys', self.root/'dev'
+        dev.mkdir()
+        for n in (0, 1):
+            entry = sysfs/f'video{n}'
+            (entry/'device/driver').mkdir(parents=True)
+            (entry/'index').write_text(str(n))
+            (entry/'name').write_text('Webcam')
+            (dev/entry.name).touch()
+        resolve = Path.resolve
+        def driver(path, strict=False):
+            return Path('uvcvideo') if path.name == 'driver' else resolve(path, strict=strict)
+        self.assertEqual(video.usb_cameras(sysfs, dev), [])
+        with patch.object(Path, 'resolve', driver):
+            self.assertEqual(video.usb_cameras(sysfs, dev), [
+                dict(source='/dev/video0', label='Webcam (video0)')])
+            (dev/'video0').unlink()
+            self.assertEqual(video.usb_cameras(sysfs, dev), [])
+
+    @unittest.skipUnless(os.getenv('Y_SCORES_USB_TEST') == '1', 'optional FFmpeg USB encoder test')
+    def test_usb_video_segments(self):
+        args = video.command('/dev/video0', False, 1)
+        args[args.index('v4l2')] = 'lavfi'
+        args[args.index('/dev/video0')] = 'testsrc2=size=320x240:rate=25:duration=3'
+        subprocess.run(args, cwd=self.root, check=True, timeout=20)
+        clips = list(self.root.glob('*.ts'))
+        self.assertEqual(len(clips), 3)
+        for clip in clips:
+            subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(clip),'-f','null','-'],
+                           check=True, timeout=10)
+
     def test_stream_copy(self):
         args = video.command('rtsp://camera/path', False)
         self.assertIn('tcp', args)

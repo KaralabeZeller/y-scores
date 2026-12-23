@@ -6,6 +6,7 @@ RequiresMountsFor=/mnt/y-scores-video
 [Service]
 User=yscores
 Group=yscores
+SupplementaryGroups=video
 Environment=Y_SCORES_RECORDING_DISK=/mnt/y-scores-video
 EnvironmentFile=-/etc/y-scores-video.env
 Environment=RCLONE_CONFIG=/var/lib/y-scores-video/rclone.conf

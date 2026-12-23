@@ -74,8 +74,9 @@ class AdminTests(unittest.TestCase):
         self.csrf=''
     def tearDown(self):
         self.server.shutdown(); self.server.server_close(); self.worker.join(); self.tmp.cleanup()
-    def request(self,path,body=None,cookie=None,origin=None,marker=True):
+    def request(self,path,body=None,cookie=None,origin=None,marker=True,request_id=None):
         headers={'Content-Type':'application/json'}
+        if request_id: headers['X-Scoreboard-Request-ID']=request_id
         if marker: headers['X-Scoreboard-Request']='1'
         if self.csrf: headers['X-Scoreboard-CSRF']=self.csrf
         if cookie: headers['Cookie']=cookie
@@ -122,6 +123,27 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(error.exception.code,403)
         error.exception.close()
 
+    def test_duplicate_requests_replay_only_the_same_authenticated_operation(self):
+        cookie=self.login()
+        key='e'*32
+        with self.request('/api/session',cookie=cookie) as response:
+            self.assertTrue(json.load(response)['retryIds'])
+        with self.request('/api/config',DEFAULTS,cookie,request_id=key) as response:
+            result=response.read()
+        with self.request('/api/config',DEFAULTS,cookie,request_id=key) as response:
+            self.assertEqual(result,response.read())
+        self.server.device.apply.assert_called_once()
+        with self.assertRaises(HTTPError) as error:
+            self.request('/api/config',{},cookie,request_id=key)
+        self.assertEqual(error.exception.code,400)
+        error.exception.close()
+        self.csrf=''
+        with self.assertRaises(HTTPError) as error:
+            self.request('/api/config',DEFAULTS,cookie,request_id=key)
+        self.assertEqual(error.exception.code,403)
+        error.exception.close()
+        self.server.device.apply.assert_called_once()
+
     def test_authenticated_mutations_require_csrf(self):
         cookie=self.login(); self.csrf=''
         with self.assertRaises(HTTPError) as error: self.request('/api/config',DEFAULTS,cookie)
@@ -146,7 +168,16 @@ class AdminTests(unittest.TestCase):
                 self.assertEqual(json.load(response)['mode'], 'off')
             with self.request('/api/video', {'mode':'continuous'}, cookie) as response:
                 self.assertEqual(json.load(response)['mode'], 'continuous')
+            cleanup = dict(scope='verified', token='snapshot', confirm=True)
+            video_recorder.write_json(root/'video-status.json', dict(at=time.time(),
+                cleanup={'verified': dict(count=2, token='snapshot')}))
+            with self.request('/api/video/cleanup', cleanup, cookie) as response:
+                self.assertEqual(json.load(response)['id'], video_recorder.read_json(root/'cleanup.json')['id'])
             self.csrf = ''
+            with self.assertRaises(HTTPError) as error:
+                self.request('/api/video/cleanup', cleanup, cookie)
+            self.assertEqual(error.exception.code, 403)
+            error.exception.close()
             with self.assertRaises(HTTPError) as error:
                 self.request('/api/video', {'mode':'off'}, cookie)
             self.assertEqual(error.exception.code, 403)

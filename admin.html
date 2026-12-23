@@ -15,7 +15,12 @@
       <button id="logout" class="secondary" type="button" hidden data-i18n="lockDevice">Lock</button>
     </div>
   </header>
-  <section id="login" class="login" aria-labelledby="loginTitle">
+  <div id="retryStatus" role="status" hidden style="position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:1000;padding:10px 16px;background:var(--surface);border:1px solid var(--border);border-radius:10px;pointer-events:none"></div>
+  <div id="sessionLoading" role="status" style="display:grid;justify-items:center;align-content:center;gap:12px;min-height:60vh;color:var(--muted)">
+    <progress aria-hidden="true" style="width:160px;accent-color:var(--accent)"></progress>
+    <span data-i18n="sessionLoading">Loading…</span>
+  </div>
+  <section id="login" class="login" aria-labelledby="loginTitle" hidden>
     <h1 id="loginTitle" data-i18n="loginTitle">Device access</h1>
     <p data-i18n="loginHelp">Enter the six-digit admin PIN for this scoreboard.</p>
     <form id="loginForm" method="post"><input type="hidden" name="username" autocomplete="username" value="admin"><label for="pin" data-i18n="adminPin">Admin PIN</label><input id="pin" name="password" type="password" inputmode="numeric" autocomplete="current-password" pattern="[0-9]{6}" maxlength="6" required><button class="primary" type="submit" data-i18n="unlockDevice">Unlock device</button><div id="loginError" class="feedback error" role="alert"></div></form>
@@ -150,6 +155,26 @@
           <p id="vMatch"></p>
           <small id="vUpdated"></small>
         </div>
+        <div class="section" id="vCleanup" hidden>
+          <div class="setting-row">
+            <div class="setting-description">
+              <h2 data-i18n="cleanupTitle">Free up recording storage</h2>
+              <p data-i18n="cleanupHelp"></p>
+            </div>
+            <div>
+              <label for="cleanupScope" data-i18n="cleanupSelect"></label>
+              <select id="cleanupScope">
+                <option value="verified" data-i18n="cleanupVerified"></option>
+                <option value="pending" data-i18n="cleanupPending"></option>
+                <option value="all" data-i18n="cleanupAll"></option>
+              </select>
+              <p id="cleanupSize"></p>
+              <p class="warning" id="cleanupWarning" data-i18n="cleanupRisk" hidden></p>
+              <div class="actions"><button type="button" id="cleanupDelete" data-i18n="cleanupDelete" disabled></button></div>
+              <p id="cleanupFeedback" role="status"></p>
+            </div>
+          </div>
+        </div>
         <div class="section">
           <div class="setting-row">
             <div class="setting-description"><h2 data-i18n="videoMode">Camera recording</h2><p data-i18n="videoHelp"></p></div>
@@ -170,7 +195,8 @@
             <div class="setting-description"><h2 data-i18n="vCamera"></h2><p data-i18n="vCameraHelp"></p></div>
             <div class="vFields">
               <label><span data-i18n="vCourt"></span><input id="vCourt" maxlength="64" placeholder="court-1"></label>
-              <label><span data-i18n="vInput"></span><select id="vInput"><option value="pull">RTSP / RTMP pull</option><option value="push">RTMP push</option></select></label>
+              <label><span data-i18n="vInput"></span><select id="vInput"><option value="pull">RTSP / RTMP pull</option><option value="push">RTMP push</option><option value="usb" data-i18n="vWebcam">USB camera</option></select></label>
+              <label id="vUsbField" hidden><span data-i18n="vWebcam"></span><select id="vUsbDevice"></select><small id="vUsbHint"></small></label>
               <div id="vEndpoint" hidden>
                 <div id="vSavedEndpoint" hidden>
                   <small id="vSavedLabel"></small><code id="vSavedUrl"></code>

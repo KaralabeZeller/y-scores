@@ -71,7 +71,55 @@ window.addEventListener('hashchange',()=>renderNavigation(location.hash.slice(1)
 window.addEventListener('error',e=>{document.getElementById('loginError').textContent=e.message});
 const $=id=>document.getElementById(id);let mode='',modeDirty=false,initialized=false,polling=false,platformAvailable=false,manualState=null,manualBusy=false,manualActive=false,manualSetupDirty=false,clockEditorDirty=false;
 let recoveryBusy=false;let csrfToken='',setupState=null,setupPolling=false,language=localStorage.getItem('yscores-language')==='es'?'es':'en';
-async function api(path,body){const response=await fetch(path,{cache:'no-store',...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-Scoreboard-Request':'1','X-Scoreboard-CSRF':csrfToken},body:JSON.stringify(body)})});const value=await response.json();if(!response.ok){if(response.status===401)lock();throw Error(value.error||'Request failed')}if(value.csrfToken)csrfToken=value.csrfToken;return value}
+let retrySession='', retrying=0;
+async function api(path,body){
+  const write=body!==undefined, session=csrfToken, options={cache:'no-store'};
+  const replay=write&&session&&session===retrySession&&!['/api/login','/api/logout','/api/admin-pin'].includes(path);
+  const retries=write&&!replay?0:2;
+  if(write){
+    options.method='POST';
+    options.headers={'Content-Type':'application/json','X-Scoreboard-Request':'1','X-Scoreboard-CSRF':session};
+    options.body=JSON.stringify(body);
+    if(replay)options.headers['X-Scoreboard-Request-ID']=Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      n=>n.toString(16).padStart(2,'0')).join('');
+  }
+  const c=setupCopy[language], notice=$('retryStatus'), started=Date.now();
+  let shown=false;
+  try{
+    for(let attempt=0;attempt<=retries;attempt++){
+      if(attempt){
+        if(!shown){shown=true;retrying++}
+        notice.textContent=c.retrying+' '+attempt+'/'+retries;
+        notice.hidden=false;
+        await new Promise(resolve=>setTimeout(resolve,attempt===1?500:1500));
+        if(session!==csrfToken||Date.now()-started>90000)break;
+      }
+      const controller=new AbortController();
+      const timer=setTimeout(()=>controller.abort(),write?25000:10000);
+      let response,value;
+      try{
+        response=await fetch(path,{...options,signal:controller.signal});
+        value=await response.json();
+      }catch(error){
+        if(!['TypeError','AbortError','SyntaxError'].includes(error.name))throw error;
+        if(response?.status===401){lock();throw Error(c.deviceLost)}
+        continue;
+      }finally{clearTimeout(timer)}
+      if(response.status===503&&value.pending)continue;
+      if(!write&&[502,503,504].includes(response.status))continue;
+      if(!response.ok){
+        if(response.status===401)lock();
+        throw Error(value.error||c.deviceLost);
+      }
+      if(value.csrfToken)csrfToken=value.csrfToken;
+      if(path==='/api/session')retrySession=value.retryIds?csrfToken:'';
+      return value;
+    }
+    throw Error(write?c.unconfirmed:c.deviceLost);
+  }finally{
+    if(shown&&--retrying===0)notice.hidden=true;
+  }
+}
 function lock(){$('pinForm').reset();$('pinFeedback').textContent='';clearHotspotCode();builtinEditing=false;builtInRadio=null;chooseRadio(false);$('hotspotAccess').open=false;$('networkForm').reset();usbEditing=false;usbRadio=null;resetUsbForm();clearWifiScan();resetVideo();++rosterRequest;prepared=null;expectsRoster=false;rosterKey='';$('protocolCard').hidden=true;$('protocolTitle').textContent='';document.querySelectorAll('.protocol-player').forEach(el=>el.remove());teamLanguage=null;$('preparedRoster').open=false;$('rosterContents').replaceChildren();$('gameHistory').open=false;$('gameHistoryList').replaceChildren();$('overlayUrl').value='';$('overlayUrl').hidden=true;if($("resetDialog").open)$("resetDialog").close();pendingReset=null;initialized=false;csrfToken='';setupState=null;navigationReady=false;$('headerDeviceName').textContent='Y-Scores';document.body.removeAttribute('data-onboarding');$('pairingPin').textContent='';$('pairingExpiry').textContent='';$('app').hidden=true;$('login').hidden=false;$('logout').hidden=true}
 function option(select,value,label){const item=document.createElement('option');item.value=value;item.textContent=label;select.append(item)}
 let resuming=false;
@@ -91,7 +139,7 @@ function renderOwnership(s){
 }
 function chooseMode(value){mode=['manual','logo','blank'].includes(value)?value:'';document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===mode))}
 async function init(state){const c=state.config;platformAvailable=state.platform_available===true;chooseMode(state.local_takeover?c.mode:'');modeDirty=false;$('swapTeams').checked=c.swap_teams===true;$('brightness').value=Math.round(c.brightness*100);$('brightnessValue').textContent=$('brightness').value+'%';if(!Array.from($('timezone').options).some(o=>o.value===c.timezone))option($('timezone'),c.timezone,c.timezone);$('timezone').value=c.timezone}
-async function refreshStatus(){if(polling)return;polling=true;try{const s=await api('/api/status');const becameAvailable=updatePlatformGate(s.platform_available===true);renderOwnership(s);expectsRoster=!!s.platform_assignment?.baseAssignment?.offlineRoster;renderManual(s.manual,s.local_takeover&&s.config.mode==='manual');$('app').hidden=false;$('login').hidden=true;$('logout').hidden=false;$('connection').textContent=s.frame_age!==null&&s.frame_age<3?setupCopy[language].deviceConnected:setupCopy[language].deviceStarting;$('connection').dataset.state=s.hardware_error?'error':s.frame_age!==null&&s.frame_age<3?'ready':'starting';$('sidebarVersion').textContent=setupCopy[language].softwareVersion+' '+s.installedVersion;$('activeMode').textContent=setupCopy[language].modeLabels[s.effective_mode||s.config.mode]||'—';$('activeTeams').textContent=s.match?s.match.teams.map(t=>t.name).join(' vs '):'—';$('activeStatus').textContent=s.match?.status||setupCopy[language].ready;const c=setupCopy[language];const a=s.platform_assignment;$('assignmentStatus').textContent=s.local_takeover?c.localBackup:(a?.baseAssignment?c.assignmentKinds[a.baseAssignment.kind]||c.platformAssigned:c.waitingAssignment);$('assignmentContent').textContent=a?.baseAssignment?(c.assignmentKinds[a.baseAssignment.kind]||c.platformAssigned)+(s.match&&!s.local_takeover?' · '+s.match.teams.map(t=>t.name).join(' vs '):''):'';$('runtimeError').textContent=s.hardware_error||s.error||'';const u=s.updateStatus;
+async function refreshStatus(){if(polling)return;polling=true;try{const s=await api('/api/status');const becameAvailable=updatePlatformGate(s.platform_available===true);renderOwnership(s);expectsRoster=!!s.platform_assignment?.baseAssignment?.offlineRoster;renderManual(s.manual,s.local_takeover&&s.config.mode==='manual');$('connection').textContent=s.frame_age!==null&&s.frame_age<3?setupCopy[language].deviceConnected:setupCopy[language].deviceStarting;$('connection').dataset.state=s.hardware_error?'error':s.frame_age!==null&&s.frame_age<3?'ready':'starting';$('sidebarVersion').textContent=setupCopy[language].softwareVersion+' '+s.installedVersion;$('activeMode').textContent=setupCopy[language].modeLabels[s.effective_mode||s.config.mode]||'—';$('activeTeams').textContent=s.match?s.match.teams.map(t=>t.name).join(' vs '):'—';$('activeStatus').textContent=s.match?.status||setupCopy[language].ready;const c=setupCopy[language];const a=s.platform_assignment;$('assignmentStatus').textContent=s.local_takeover?c.localBackup:(a?.baseAssignment?c.assignmentKinds[a.baseAssignment.kind]||c.platformAssigned:c.waitingAssignment);$('assignmentContent').textContent=a?.baseAssignment?(c.assignmentKinds[a.baseAssignment.kind]||c.platformAssigned)+(s.match&&!s.local_takeover?' · '+s.match.teams.map(t=>t.name).join(' vs '):''):'';$('runtimeError').textContent=s.hardware_error||s.error||'';const u=s.updateStatus;
 $('installedVersion').textContent=s.installedVersion||'—';
 renderDisplayTest(s.display_test);
 $('updaterBadge').textContent=u?.enabled?c.updaterEnabled:c.updaterDisabled;
@@ -99,7 +147,9 @@ $('updateState').textContent=(u?.enabled?(c.updateStates[u.state]||c.ready):c.up
 $('updateProgress').hidden=!u?.enabled||['READY','UNAVAILABLE','SUCCEEDED','FAILED','CANCELLED','EXPIRED','ROLLED_BACK'].includes(u.state);
 $('updateProgress').value=u?.progressPercent||0;
 ['deferHour','deferDay','resumeUpdates'].forEach(id=>$(id).disabled=!u?.enabled);
-$('preview').src='/api/preview.png?t='+Date.now();if(initialized&&becameAvailable)await init(s);if(!initialized){await api('/api/session');initialized=true;await refreshSetup();await init(s)}}catch(e){if(initialized){$('connection').textContent=setupCopy[language].deviceLost;$('connection').dataset.state='error';$('runtimeError').textContent=e.message}}finally{polling=false}}
+$('preview').src='/api/preview.png?t='+Date.now();if(initialized&&becameAvailable)await init(s);if(!initialized){await api('/api/session');initialized=true;await refreshSetup();await init(s)}
+if(initialized){$('app').hidden=false;$('login').hidden=true;$('logout').hidden=false;}
+}catch(e){if(!initialized){$('app').hidden=true;$('logout').hidden=true;if($('login').hidden)$('loginError').textContent=setupCopy[language].deviceLost;$('login').hidden=false}else{$('connection').textContent=setupCopy[language].deviceLost;$('connection').dataset.state='error';$('runtimeError').textContent=e.message}}finally{polling=false}}
 const login=async e=>{e.preventDefault();try{await api('/api/login',{pin:$('pin').value});$('pin').value='';$('loginError').textContent='';await refreshStatus()}catch(e){$('loginError').textContent=e.message}};
 $('logout').onclick=async()=>{try{await api('/api/logout',{});lock()}catch(e){$('runtimeError').textContent=e.message}};
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{chooseMode(b.dataset.mode);modeDirty=true;$('feedback').dataset.i18n='backupPending';$('feedback').textContent=setupCopy[language].backupPending});
@@ -155,6 +205,7 @@ Object.assign(uiCopy.en,{
   vSession:'Current recording',vStorage:'Recording storage',vQueue:'Upload queue',vVerified:'verified locally',vParts:'segments',
   vCheck:'Verifying',vMatch:'Match',vUpdated:'Last report',vLast:'Last verified',vCamera:'Camera input',
   vCourt:'Court ID',vInput:'Connection',vSource:'Camera or listener URL',
+  vWebcam:'USB camera or phone (UVC)',vUsbNone:'Connect a webcam or select Webcam in the phone’s USB options. Use a data cable.',vUsbMissing:'Disconnected',vUsbUpdate:'Start or update the video worker for USB support.',vUsbPick:'Select a camera',vUrlRequired:'Enter the camera URL.',
   vDelivery:'Footage delivery',vDeliveryHelp:'Send original video and match metadata for remote production. Local mode keeps queued files locally. A transfer in progress finishes at its original destination.',
   vBoardName:'Scoreboard name',vInvite:'One-time invitation',vPair:'Pair with PC',vLocal:'Local address · tried first',vExternal:'Public IP or hostname',vPort:'TCP port',
   vPairHelp:'On the PC, open Connect scoreboards and create an invitation. Paste the code here on a trusted network. After pairing, test the upload and save. No camera footage is sent during the test.',
@@ -183,6 +234,7 @@ Object.assign(uiCopy.es,{
   vSession:'Grabación actual',vStorage:'Almacenamiento',vQueue:'Cola de subida',vVerified:'verificados localmente',vParts:'segmentos',
   vCheck:'Verificando',vMatch:'Partido',vUpdated:'Último informe',vLast:'Última verificación',vCamera:'Entrada de cámara',
   vCourt:'ID de cancha',vInput:'Conexión',vSource:'URL de cámara o recepción',
+  vWebcam:'Cámara o teléfono USB (UVC)',vUsbNone:'Conecta una cámara o selecciona Cámara web en las opciones USB del teléfono. Usa un cable de datos.',vUsbMissing:'Desconectada',vUsbUpdate:'Inicia o actualiza el servicio de video para usar USB.',vUsbPick:'Selecciona una cámara',vUrlRequired:'Introduce la URL de la cámara.',
   vDelivery:'Envío de vídeo',vDeliveryHelp:'Envía el vídeo original y los datos del partido para producción remota. El modo local conserva la cola localmente. La transferencia en curso termina en su destino original.',
   vBoardName:'Nombre del marcador',vInvite:'Invitación de un solo uso',vPair:'Vincular al PC',vLocal:'Dirección local · primera opción',vExternal:'IP pública o dominio',vPort:'Puerto TCP',
   vPairHelp:'En el PC abre Connect scoreboards y crea una invitación. Pega el código aquí en una red de confianza. Tras vincular, prueba la subida y guarda. La prueba no envía grabaciones.',
@@ -312,10 +364,11 @@ function renderListener(){
   const custom=info.ip&&!info.standard;
   $('vAll').disabled=!!custom;
   const automatic=all&&!custom&&$('vInput').value==='push';
-  $('savedSource').hidden=!videoConfig?.hasSource;
+  const usb=$('vInput').value==='usb';
+  $('savedSource').hidden=usb||!!videoConfig?.usbDevice||!videoConfig?.hasSource;
   $('replaceSource').textContent=editingSource?c.keepSource:c.replaceSource;
   $('showSource').textContent=revealTimer?c.hideSource:c.showSource;
-  $('vSource').disabled=automatic||!!(videoConfig?.hasSource&&!editingSource);
+  $('vSource').disabled=usb||automatic||!!(videoConfig?.hasSource&&!videoConfig.usbDevice&&!editingSource);
   $('vSource').required=!$('vSource').disabled;
   $('vSource').closest('label').hidden=$('vSource').disabled;
   const server=ip&&!custom?'rtmp://'+ip+':'+(info.port||1935)+'/live':'';
@@ -367,7 +420,62 @@ $('vPair').onclick=async()=>{
   }catch(e){feedback.textContent=e.message}
   finally{videoSaving=false;$('vPair').disabled=false}
 };
+Object.assign(uiCopy.en,{
+  sessionLoading:'Loading…',
+  retrying:'Reconnecting to the scoreboard…',unconfirmed:'No confirmation from the scoreboard. Check the current state before trying again.',
+  cleanupTitle:'Free up recording storage',cleanupSelect:'Local segments to delete',
+  cleanupHelp:'Only deletes local copies on this Pi. Active sessions and transfers are excluded. Check your archive first.',
+  cleanupVerified:'Verified uploads only',cleanupPending:'Pending uploads only',cleanupAll:'All eligible segments',
+  cleanupRisk:'Pending footage may be the only copy. Deleting it cancels its upload.',
+  cleanupDelete:'Delete from Pi…',cleanupConfirm:'Permanently delete from the Pi?',
+  cleanupRunning:'Waiting for the recorder…',cleanupStale:'The selection changed. Review the updated list and try again.',
+  cleanupDone:'Deleted',cleanupSkipped:'Skipped',cleanupTimeout:'Result unavailable. Check the storage totals before retrying.'
+});
+Object.assign(uiCopy.es,{
+  sessionLoading:'Cargando…',
+  retrying:'Reconectando con el marcador…',unconfirmed:'El marcador no confirmó la operación. Revisa el estado antes de reintentar.',
+  cleanupTitle:'Liberar espacio de grabación',cleanupSelect:'Segmentos locales a eliminar',
+  cleanupHelp:'Solo se eliminan copias locales de esta Pi. Se excluyen sesiones y transferencias activas. Revisa tu respaldo primero.',
+  cleanupVerified:'Solo subidas verificadas',cleanupPending:'Solo subidas pendientes',cleanupAll:'Todos los segmentos disponibles',
+  cleanupRisk:'Las grabaciones pendientes podrían ser la única copia. Al eliminarlas se cancela su subida.',
+  cleanupDelete:'Eliminar de la Pi…',cleanupConfirm:'¿Eliminar permanentemente de la Pi?',
+  cleanupRunning:'Esperando al grabador…',cleanupStale:'La selección cambió. Revisa la lista actualizada y vuelve a intentar.',
+  cleanupDone:'Eliminados',cleanupSkipped:'Omitidos',cleanupTimeout:'Resultado no disponible. Revisa el espacio antes de reintentar.'
+});
+let cleanupPreview=null, cleanupJob=null;
+function showCleanup(){
+  const c=setupCopy[language], scope=$('cleanupScope').value, item=cleanupPreview?.[scope];
+  $('vCleanup').hidden=!item&&!cleanupJob;
+  $('cleanupSize').textContent=item?item.count+' '+c.vParts+' · '+videoSize(item.bytes):'';
+  $('cleanupWarning').hidden=scope==='verified';
+  $('cleanupDelete').disabled=!item?.count||!!cleanupJob;
+  $('cleanupScope').disabled=!!cleanupJob;
+}
+$('cleanupScope').onchange=showCleanup;
+$('cleanupDelete').onclick=async()=>{
+  const scope=$('cleanupScope').value, item=cleanupPreview?.[scope], c=setupCopy[language];
+  if(!item?.count||cleanupJob)return;
+  if(!confirm([c.cleanupConfirm,$('cleanupScope').selectedOptions[0].textContent,
+    $('cleanupSize').textContent,scope==='verified'?c.cleanupHelp:c.cleanupRisk].join('\n')))return;
+  const job=cleanupJob={started:Date.now()};
+  $('cleanupFeedback').textContent=c.cleanupRunning;
+  showCleanup();
+  try{
+    const result=await api('/api/video/cleanup',{scope,token:item.token,confirm:true});
+    job.id=result.id;
+    refreshVideo();
+  }catch(e){
+    if(cleanupJob!==job)return;
+    cleanupJob=null;
+    $('cleanupFeedback').textContent=e.message;
+    showCleanup();
+  }
+};
 function resetVideo(){
+  cleanupJob=cleanupPreview=usbCameras=null;
+  $('cleanupFeedback').textContent='';
+  $('cleanupScope').value='verified';
+  showCleanup();
   loadPeer(null);recorderSupportsPairing=false;
   videoRequest++;
   videoConfig=null;
@@ -378,6 +486,25 @@ function resetVideo(){
   $('vSave').disabled=true;
   $('videoMetrics').hidden=$('vTransfer').hidden=true;
   for(const id of ['vMatch','vUpdated','videoState','vFeedback','videoFeedback','vKeyHint','vTarget'])$(id).textContent='';
+}
+let usbCameras=null;
+function renderUsb(c){
+  const usb=$('vInput').value==='usb', select=$('vUsbDevice');
+  $('vUsbField').hidden=!usb;
+  if(!usb)return;
+
+  const devices=usbCameras||[], selected=select.value||videoConfig?.usbDevice||'';
+  const missing=selected&&!devices.some(d=>d.source===selected);
+  const options=devices.map(d=>[d.source,d.label]);
+  if(missing)options.unshift([selected,c.vUsbMissing+' · '+selected]);
+  if(!selected&&devices.length!==1)options.unshift(['',c.vUsbPick]);
+  const key=JSON.stringify(options);
+  if(select.dataset.options!==key){
+    select.replaceChildren(...options.map(([value,label])=>new Option(label,value)));
+    select.dataset.options=key;
+    if(selected)select.value=selected;
+  }
+  $('vUsbHint').textContent=!usbCameras?c.vUsbUpdate:!devices.length?c.vUsbNone:'';
 }
 function videoFields(){
   renderGuide();
@@ -407,6 +534,7 @@ function videoFields(){
   $('vKey').hidden=$('vKey').disabled;
   $('vKeyHint').textContent=videoConfig?.keyAccount||'';
   renderListener();
+  renderUsb(c);
   $('vSource').placeholder=$('vInput').value==='push'?$('vPiUrl').textContent:'rtsp://192.168.10.20:554/stream1';
 }
 function loadVideoConfig(config,pending){
@@ -417,7 +545,9 @@ function loadVideoConfig(config,pending){
   loadPeer(config.receiver?.device?config.receiver:pending);
   $('vCourt').value=config.court;
   $('vAll').checked=listener?.ip==='0.0.0.0'&&listener?.standard;
-  $('vInput').value=config.listen?'push':'pull';
+  $('vInput').value=config.usbDevice?'usb':config.listen?'push':'pull';
+  $('vUsbDevice').replaceChildren();
+  delete $('vUsbDevice').dataset.options;
   $('vProvider').value=config.provider;
   $('vHost').value=config.smbHost||'';
   $('vUser').value=config.smbUser||'';
@@ -431,7 +561,9 @@ $('vProvider').onchange=()=>{
 };
 $('vHost').oninput=$('vUser').oninput=videoFields;
 $('vInput').onchange=()=>{
-  if(videoConfig&&videoConfig.listen!==($('vInput').value==='push'))editSource('');
+  hideSource();
+  if($('vInput').value==='usb'){editingSource=false;$('vSource').value=''}
+  else if(videoConfig&&videoConfig.listen!==($('vInput').value==='push'))editSource('');
   videoFields();
 };
 $('videoMode').onchange=()=>{videoDirty=true;renderGuide()};
@@ -445,6 +577,14 @@ $('vConfig').onsubmit=async event=>{
     listen:$('vInput').value==='push',provider:$('vProvider').value,destination:$('vPath').value.trim(),limit:$('vLimit').value.trim()};
   if(settings.listen&&$('vAll').checked&&!$('vAll').disabled)
     settings.source='rtmp://0.0.0.0:'+(listener?.port||1935)+'/live/court2';
+  if($('vInput').value==='usb'){
+    settings.source=$('vUsbDevice').value;
+    if(!usbCameras||!settings.source){
+      $('vFeedback').textContent=usbCameras?c.vUsbPick:c.vUsbUpdate;return;
+    }
+  }else if(config.usbDevice&&!settings.source){
+    $('vFeedback').textContent=c.vUrlRequired;return;
+  }
   if(settings.provider==='smb')Object.assign(settings,{smbHost:$('vHost').value.trim(),smbUser:$('vUser').value.trim(),smbPassword:$('vPassword').disabled?'':$('vPassword').value});
   if(settings.provider==='companion')settings.receiver=selectedPeer();
   const file=$('vKey').files[0];
@@ -479,6 +619,18 @@ function videoTime(seconds){
 }
 function renderVideo(d){
   const c=setupCopy[language], live=d.online&&d.free!=null;
+  cleanupPreview=live?d.cleanup:null;
+  if(cleanupJob?.id&&cleanupJob.id===d.cleanupResult?.id){
+    const r=d.cleanupResult;
+    $('cleanupFeedback').textContent=r.stale?c.cleanupStale:
+      c.cleanupDone+' '+r.removed+' · '+c.cleanupSkipped+' '+r.failed;
+    $('cleanupScope').value='verified';
+    cleanupJob=null;
+  }else if(cleanupJob&&Date.now()-cleanupJob.started>45000){
+    $('cleanupFeedback').textContent=c.cleanupTimeout;
+    cleanupJob=null;
+  }
+  showCleanup();
   const state=d.online?d.state:'offline';
   $('videoState').textContent=state==='unconfigured'?c.vMissing:c.videoStates[state]||c.vStale;
   $('videoState').classList.toggle('warning',['offline','disk','low','waiting'].includes(state));
@@ -509,9 +661,11 @@ function renderVideo(d){
   $('vDetails').textContent=details.join(' · ');
   $('vTarget').textContent=[d.segment?d.target:d.active?.destination,d.segment].filter(Boolean).join(' / ');
 }
+let videoPoll=null;
 async function refreshVideo(body){
-  if(videoSaving)return;
+  if(videoSaving||(!body&&videoPoll))return;
   const request=++videoRequest;
+  if(!body)videoPoll=request;
   if(body)videoSaving=true;
   const feedback=$(body?.settings?'vFeedback':'videoFeedback');
   try{
@@ -522,6 +676,7 @@ async function refreshVideo(body){
     if(!videoDirty)$('videoMode').value=data.mode;
     renderGuide();
     listener=data.listener;
+    usbCameras=data.online&&Array.isArray(data.usbCameras)?data.usbCameras:null;
     if(body?.settings)chosenIp='';
     recorderSupportsPairing=!!(data.online&&data.companionReady);
     if(data.settings&&(!videoConfig||body?.settings))loadVideoConfig(data.settings,data.pendingReceiver);
@@ -534,7 +689,10 @@ async function refreshVideo(body){
     if(request!==videoRequest)return;
     if(!body)renderVideo({online:false});
     feedback.textContent=error.message;
-  }finally{if(body)videoSaving=false}
+  }finally{
+    if(body)videoSaving=false;
+    if(videoPoll===request)videoPoll=null;
+  }
 }
 setInterval(()=>{if(initialized&&activeView==='video')refreshVideo()},3000);
 Object.keys(uiCopy).forEach(key=>Object.assign(setupCopy[key],uiCopy[key]));
@@ -1066,7 +1224,9 @@ $('confirmReset').onclick=()=>{
   const action=pendingReset;pendingReset=null;$('resetDialog').close();
   if(action==='clock')manualCommand('adjustClock',{seconds:0});else if(action==='match')manualCommand('reset');
 };
-manualTab(false);translateSetup();refreshStatus();setInterval(()=>{if(initialized)refreshStatus()},750);setInterval(()=>{if(initialized)refreshSetup()},5000);
+manualTab(false);translateSetup();
+refreshStatus().finally(()=>{$('sessionLoading').hidden=true});
+setInterval(()=>{if(initialized)refreshStatus()},750);setInterval(()=>{if(initialized)refreshSetup()},5000);
 
 $('resumePlatform').onclick=async()=>{
   if(resuming||!platformAvailable)return;

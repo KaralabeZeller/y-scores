@@ -486,7 +486,22 @@ Video is off by default. Allow about 3.6 GB/hour at 8 Mbit/s.
    the separate worker. No video environment file is required. Unlock the
    local admin and open **Video**. Use an isolated, trusted network for
    setup. The local admin uses HTTP, including for credential submission.
-3. Under **Camera input**, enter the court ID and the stream URL.
+3. Under **Camera input**, enter the court ID and select one camera.
+   For **USB camera or phone (UVC)**, connect a webcam or a compatible phone
+   with a data cable. On the phone select Webcam in USB options. Charging,
+   file transfer and USB tethering do not expose a UVC camera. Select the device
+   in the refreshed list and save. No URL is needed. Keep the same USB
+   port across restarts. On systems without stable by-path links, recheck
+   the selected video number after reconnecting. The worker retries when
+   the selected device returns. FFmpeg uses the default V4L2 capture mode
+   and encodes video only with libx264. Check CPU usage and playback on
+   the target Pi. Test with Continuous, then switch to Off.
+   Existing installations must update both the admin and the separate
+   video worker. Rerun the video installer with the same storage option
+   as before so the worker gets the video group. To roll back, switch
+   to a network source and save before restoring the previous worker
+   and admin. The installer preserves the existing recording queue.
+
    For RTSP or RTMP pull, use the camera address, for example
    `rtsp://192.168.10.20:554/stream1`. For RTMP push, enter the Pi's
    dedicated LAN listener URL, for example `rtmp://192.168.10.5:1935/live/court`.
@@ -551,8 +566,16 @@ For rclone, immutable copy followed by a full read-back check marks the local di
 `.verified`. This consumes download bandwidth as well as upload bandwidth.
 `VIDEO_BWLIMIT=1M` limits rclone to 1 MiB/s. Allow for both passes or
 expect a backlog. A failed transfer can restart from the segment boundary.
-Nothing automatically deletes footage. Move or remove only verified segments
-after checking the archive. Capture pauses below 2 GiB free. If the SSD
+Nothing automatically deletes footage. After checking the archive, open
+**Video → Free up recording storage** and keep **Verified uploads only**
+selected. Review the eligible segment count and estimated size, then confirm
+deletion from the Pi. Pending-only and all-segment cleanup can permanently
+erase footage that has never been uploaded. Remote copies are unchanged.
+Active recording sessions and current transfers are excluded. Switch to Off
+to finish an active session before cleaning its segments. If the list changes,
+review the refreshed totals before retrying. The controls require the updated
+admin and video worker (rerun the video installer with the original storage option).
+Capture pauses below 2 GiB free on an SSD or 10 GiB on system storage. If the SSD
 was missing at boot, mount it and restart the video service.
 
 Before a tournament, check `systemctl status y-scores-video`, record through

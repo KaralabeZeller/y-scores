@@ -1,6 +1,7 @@
 """LAN admin and display service for the three-panel Y-Sports scoreboard."""
 import argparse
 import copy
+import hashlib
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -370,6 +371,26 @@ class Auth:
             pin_path.write_text(str(secrets.randbelow(900000)+100000)+'\n')
             pin_path.chmod(0o600)
         self.pin=pin_path.read_text().strip(); self.sessions={}; self.csrf_tokens={}; self.attempts={}; self.lock=threading.Lock()
+        self.requests = {}
+
+    def begin_request(self, csrf, key, path, value):
+        # A retry is authenticated again before looking up the original operation.
+        if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
+            raise ValueError('Invalid request ID')
+        digest = hashlib.sha256(json.dumps([path, value], sort_keys=True).encode()).digest()
+        with self.lock:
+            now = time.monotonic()
+            self.requests = {k: v for k, v in self.requests.items() if v['until'] > now}
+            entry = self.requests.get((csrf, key))
+            if entry:
+                if digest != entry['digest']:
+                    raise ValueError('Request ID already used for another operation')
+                return entry, False
+            if len(self.requests) >= 512:
+                raise ValueError('Too many recent operations. Please wait.')
+            entry = dict(digest=digest, ready=threading.Event(), until=float('inf'))
+            self.requests[csrf, key] = entry
+            return entry, True
     def _check_pin(self,pin,address,now):
         count,start=self.attempts.get(address,(0,now))
         if now-start>60: count,start=0,now
@@ -426,6 +447,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,format,*args): LOG.debug(format,*args)
     def send(self,status,body,content_type='application/json',cookie=None):
         if not isinstance(body,bytes): body=json.dumps(body).encode()
+        # Publish before writing to the socket: a dropped response must not repeat a change.
+        entry = getattr(self, 'pending_request', None)
+        if entry is not None:
+            self.pending_request = None
+            entry['response'] = (status, body, content_type)
+            entry['until'] = time.monotonic() + 180
+            entry['ready'].set()
         self.send_response(status); self.send_header('Content-Type',content_type)
         self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
@@ -502,7 +530,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, history)
             if route.path == '/api/overlay-link':
                 return self.send(200, {'path': '/overlay#' + self.server.device.overlay_key(create=True)})
-            if route.path=='/api/session': return self.send(200,{'csrfToken':self.server.auth.csrf(self.headers.get('Cookie'))})
+            if route.path=='/api/session': return self.send(200,{'csrfToken':self.server.auth.csrf(self.headers.get('Cookie')), 'retryIds':True})
             if route.path=='/api/setup': return self.send(200,dict(identity=self.server.identity.public(),platform=self.server.platform.public(),network=self.server.network.status(),access=self.server.access()))
             if route.path=='/api/network/monitor': return self.send(200,network_diagnostics.monitor())
             if route.path=='/api/network/scan-usb': return self.send(200,self.server.network.request('scan-usb'))
@@ -534,6 +562,14 @@ class Handler(BaseHTTPRequestHandler):
             csrf=self.server.auth.csrf(self.headers.get('Cookie'))
             if not csrf or not secrets.compare_digest(csrf,self.headers.get('X-Scoreboard-CSRF','')):
                 return self.send(403,{'error':'Refresh the local admin session'})
+            key = self.headers.get('X-Scoreboard-Request-ID')
+            if key and self.path not in ('/api/logout','/api/admin-pin','/api/video/source'):
+                entry, first = self.server.auth.begin_request(csrf, key, self.path, value)
+                if not first:
+                    if not entry['ready'].wait(8):
+                        return self.send(503, {'pending':True})
+                    return self.send(*entry['response'])
+                self.pending_request = entry
             if self.path=='/api/updates/defer': return self.send(200,defer(self.server.device.path.parent/'update-deferral.json',value.get('minutes')))
             if self.path in ('/api/updates/reserve','/api/updates/release'):
                 if self.client_address[0] not in ('127.0.0.1','::1'): return self.send(403,{'error':'Local updater only'})
@@ -551,6 +587,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not config['source']:
                     raise ValueError('Camera URL is managed by the recorder service')
                 return self.send(200,{'source':config['source']})
+            if self.path == '/api/video/cleanup':
+                with self.server.device.apply_lock:
+                    return self.send(200, video_recorder.request_cleanup(value))
             if self.path == '/api/video':
                 if 'pair' in value:
                     with self.server.device.apply_lock:
