@@ -1,4 +1,4 @@
-"""Optional single-camera recorder. Only small JSON messages cross into the admin."""
+"""Optional single-camera recorder and on-demand admin preview."""
 import companion
 import csv
 import hashlib
@@ -278,22 +278,127 @@ def wanted(mode, context):
         context.get('mode') == 'manual' and bool(context.get('started')))
 
 
-def command(source, listen, seconds=60):
-    output = ['-map', '0:a:0?', '-c', 'copy']
+def camera_input(source, listen):
     if usb_source(source) and not listen:
         options = ['-f', 'v4l2']
-        output = ['-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
-                  '-crf', '23', '-force_key_frames', f'expr:gte(t,n_forced*{seconds})']
     elif source.startswith('rtsp://') and not listen:
         options = ['-rtsp_transport', 'tcp']
     elif source.startswith('rtmp://'):
         options = ['-listen', '1'] if listen else []
     else:
         raise ValueError('Expected USB webcam, RTSP pull or RTMP pull/listen')
-    return ['ffmpeg', '-nostdin', '-loglevel', 'error', *options, '-i', source,
+    return [*options, '-i', source]
+
+
+def command(source, listen, seconds=60):
+    output = ['-map', '0:a:0?', '-c', 'copy']
+    if usb_source(source) and not listen:
+        output = ['-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+                  '-crf', '23', '-force_key_frames', f'expr:gte(t,n_forced*{seconds})']
+    return ['ffmpeg', '-nostdin', '-loglevel', 'error', *camera_input(source, listen),
             '-map', '0:v:0', *output, '-f', 'segment',
             '-segment_format', 'mpegts', '-segment_time', str(seconds),
             '-segment_list', 'closed.csv', '-segment_list_type', 'csv', '%08d.ts']
+
+
+PREVIEW_LOCK = threading.Lock()
+
+
+def follow_capture(folder, pipe, done):
+    """Follow the open segment across rotations without taking the recorder lock."""
+    current = None
+    try:
+        while not done.is_set() and folder.is_dir():
+            if current:
+                block = current.read(64 * 1024)
+                if block:
+                    pipe.write(block)
+                    continue
+            newest = max(folder.glob('[0-9]' * 8 + '.ts'), default=None)
+            if newest and (not current or newest.name > Path(current.name).name):
+                try:
+                    stream = newest.open('rb')
+                except FileNotFoundError:
+                    continue
+                if current:
+                    current.close()
+                else:
+                    # Start near live, letting the decoder sync at a keyframe.
+                    stream.seek(max(0, os.fstat(stream.fileno()).st_size - 512 * 1024) // 188 * 188)
+                current = stream
+            else:
+                done.wait(.08)
+    except (OSError, ValueError):
+        pass
+    finally:
+        if current:
+            current.close()
+        pipe.close()
+
+
+def preview_frames(state):
+    """Yield native-size JPEGs for one viewer. Caller holds PREVIEW_LOCK."""
+    status = read_json(RUNTIME / 'video-status.json')
+    config = settings(state)
+    if not 0 <= time.time() - status.get('at', 0) < 15:
+        raise ValueError('offline')
+    if config['revision'] != status.get('active', {}).get('revision', ''):
+        raise ValueError('applying')
+    session = status.get('session')
+    folder = None
+    if session:
+        if not re.fullmatch(r'\d{8}T\d{6}Z-[a-f0-9]{32}', session):
+            raise ValueError('unavailable')
+        disk = SYSTEM_DISK if status.get('systemDisk') else DISK
+        folder = disk / 'recordings' / (session + '.capture')
+        inputs = ['-f', 'mpegts', '-i', 'pipe:0']
+    else:
+        source = config['source']
+        if not source:
+            raise ValueError('source')
+        if status.get('state') == 'waiting':
+            raise ValueError('waiting')
+        if usb_source(source) and source not in [cam['source'] for cam in usb_cameras()]:
+            raise ValueError('camera')
+        inputs = camera_input(source, config['listen'])
+    args = ['ffmpeg', '-nostdin', '-loglevel', 'error', '-threads', '2',
+            '-analyzeduration', '500000', '-probesize', '2000000', *inputs,
+            '-map', '0:v:0', '-an', '-vf', 'fps=4', '-threads', '2',
+            '-c:v', 'mjpeg', '-q:v', '5', '-f', 'mpjpeg', 'pipe:1']
+    done = threading.Event()
+    with subprocess.Popen(args, stdin=subprocess.PIPE if folder else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        timer = threading.Timer(12, proc.kill)
+        timer.start()
+        try:
+            if folder:
+                threading.Thread(target=follow_capture, args=(folder, proc.stdin, done), daemon=True).start()
+            started = None
+            while line := proc.stdout.readline(256):
+                if not line.lower().startswith(b'content-type: image/jpeg'):
+                    continue
+                length = proc.stdout.readline(256)
+                if not length.lower().startswith(b'content-length:'):
+                    break
+                size = int(length.split(b':')[1])
+                if not 0 < size <= 12 * 1024 * 1024 or proc.stdout.readline(4).strip():
+                    break
+                frame = proc.stdout.read(size)
+                if len(frame) != size:
+                    break
+                if started is None:
+                    started = time.monotonic()
+                    timer.cancel()
+                    timer = threading.Timer(10, proc.kill)
+                    timer.start()
+                if time.monotonic() - started >= 10:
+                    break
+                yield frame
+        finally:
+            done.set()
+            timer.cancel()
+            proc.kill()
+            proc.wait()
 
 
 def finalize(folder, video, timing, metadata):
@@ -421,7 +526,14 @@ def run_transfer(args, report, env):
         reader = threading.Thread(target=update_stats, args=(proc.stderr, report), daemon=True)
         reader.start()
         try:
-            code = proc.wait(timeout=1800)
+            deadline = time.monotonic() + 1800
+            while True:
+                try:
+                    code = proc.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline or not Path(args[2]).is_dir():
+                        raise
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -440,7 +552,8 @@ def transfer(folder, remote, limit, report=None, env=None):
         args = ['rclone', *operation, str(folder), dest, *common]
         report.update(phase=operation[0], done=0, size=0, speed=0, eta=None)
         run_transfer(args, report, env)
-    folder.rename(folder.with_suffix('.verified'))
+    with QUEUE_LOCK:
+        folder.rename(folder.with_suffix('.verified'))
 
 
 def upload_target(config):
@@ -492,7 +605,7 @@ def test_delivery(state, data, action):
 
 QUEUE_LOCK = threading.Lock()
 WORKER_ID = uuid4().hex
-SCOPES = ('verified', 'pending', 'all')
+SCOPES = ('verified', 'all')
 
 
 def request_cleanup(data):
@@ -500,14 +613,16 @@ def request_cleanup(data):
     scope = data.get('scope')
     status = read_json(RUNTIME / 'video-status.json')
     path = RUNTIME / 'cleanup.json'
-    if scope not in SCOPES or data.get('confirm') is not True:
+    if (scope not in SCOPES or data.get('confirm') is not True or
+            (scope == 'all' and data.get('confirmAll') is not True)):
         raise ValueError('Confirm a valid cleanup selection.')
     preview = status.get('cleanup', {}).get(scope)
-    if not preview or not preview['count'] or not 0 <= time.time() - status['at'] < 15:
+    if not preview or not (preview['count'] or preview.get('active')) or not 0 <= time.time() - status['at'] < 15:
         raise ValueError('Refresh Video and check the recording service.')
     if data.get('token') != preview['token'] or path.exists():
         raise ValueError('Recording list changed or cleanup in progress. Refresh and retry.')
-    job = dict(id=uuid4().hex, scope=scope, token=preview['token'], at=time.time())
+    job = dict(id=uuid4().hex, scope=scope, token=preview['token'], at=time.time(),
+               confirmAll=data.get('confirmAll') is True)
     write_json(path, job)
     return {'id': job['id']}
 
@@ -516,9 +631,8 @@ def inventory(root, session, report):
     groups = {scope: [] for scope in SCOPES}
     for folder in root.iterdir():
         kind = {'.verified': 'verified', '.ready': 'pending'}.get(folder.suffix)
-        if not kind or (session and folder.stem.startswith(session + '-')):
-            continue
-        if report.get('uploading') and folder.stem == report.get('segment'):
+        # Finalized segments are independent of the open .capture file.
+        if not kind:
             continue
         if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}-[0-9]{8}', folder.stem):
             continue
@@ -533,19 +647,23 @@ def inventory(root, session, report):
             item = (folder, sum(p.stat().st_size for p in files))
         except OSError:
             continue
-        groups[kind].append(item)
+        if kind == 'verified' and not (report.get('uploading') and folder.stem == report.get('segment')):
+            groups['verified'].append(item)
         groups['all'].append(item)
     preview = {}
     for key, items in groups.items():
         digest = hashlib.sha256((WORKER_ID + key).encode())
+        if key == 'all':
+            digest.update((session or '').encode())
         for folder, size in sorted(items):
-            digest.update(f'{folder.name}:{size};'.encode())
-        preview[key] = dict(count=len(items), bytes=sum(size for _, size in items),
+            digest.update(f'{folder.stem}:{size};'.encode())
+        active = key == 'all' and bool(session)
+        preview[key] = dict(count=len(items), active=active, bytes=sum(size for _, size in items),
                             token=digest.hexdigest())
     return preview, groups
 
 
-def process_cleanup(root, session, report):
+def process_cleanup(root, session, report, capture=None):
     path = RUNTIME / 'cleanup.json'
     job = read_json(path)
     scope = job.get('scope')
@@ -553,27 +671,29 @@ def process_cleanup(root, session, report):
     try:
         if scope not in SCOPES or not 0 <= time.time() - job.get('at', 0) < 30:
             return
-        preview, groups = inventory(root, session, report)
-        if preview[scope]['token'] != job.get('token'):
+        if scope == 'all' and job.get('confirmAll') is not True:
             return
-        result['stale'] = False
-        for folder, _ in groups[scope]:
-            try:
-                # Never race a transfer, including one started after the preview.
-                with QUEUE_LOCK:
-                    if report.get('uploading') and folder.stem == report.get('segment'):
-                        result['failed'] += 1
-                        continue
+        with QUEUE_LOCK:
+            preview, groups = inventory(root, session, report)
+            if preview[scope]['token'] != job.get('token'):
+                return
+            if scope == 'all' and capture is not None:
+                capture.close()
+                result['closed'] = True
+                _, groups = inventory(root, None, report)
+            result['stale'] = False
+            for folder, _ in groups[scope]:
+                try:
                     if folder.is_symlink():
                         raise OSError('Unexpected link')
                     retired = folder.with_suffix('.deleting')
                     folder.rename(retired)
-                (retired / 'video.ts').unlink()
-                (retired / 'metadata.json').unlink()
-                retired.rmdir()
-                result['removed'] += 1
-            except OSError:
-                result['failed'] += 1
+                    (retired / 'video.ts').unlink()
+                    (retired / 'metadata.json').unlink()
+                    retired.rmdir()
+                    result['removed'] += 1
+                except OSError:
+                    result['failed'] += 1
     finally:
         report['cleanupResult'] = result
         path.unlink(missing_ok=True)
@@ -609,7 +729,8 @@ def uploads(root, stop, report):
             try:
                 if config['provider']=='companion':
                     companion.request(config['receiver'],'part',folder=folder,limit=config['limit'],report=report)
-                    folder.rename(folder.with_suffix('.verified'))
+                    with QUEUE_LOCK:
+                        folder.rename(folder.with_suffix('.verified'))
                 else:
                     transfer(folder, remote, config['limit'], report, env)
                 failures.pop(folder, None)
@@ -617,6 +738,10 @@ def uploads(root, stop, report):
                 if failures:
                     break  # Recheck older gaps after each completed transfer.
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                if not folder.exists():
+                    failures.pop(folder, None)
+                    report.update(uploading=False, segment=None, uploadError=False, retryAt=None)
+                    break
                 report.update(deliveryError=str(exc) if isinstance(exc,ValueError) else '',uploadError=True, uploading=False, retryAt=time.time() + 30)
                 attempts = failures.get(folder, (0, 0))[0] + 1
                 # A permanently bad part must not block all other recordings.
@@ -677,7 +802,9 @@ def main():
                 uploader.start()
             session = capture.folder.stem if capture else None
             if (RUNTIME / 'cleanup.json').exists():
-                process_cleanup(root, session, report)
+                process_cleanup(root, session, report, capture)
+                if report.get('cleanupResult', {}).get('closed'):
+                    capture = session = None
                 next_scan = next_inventory = 0
             if time.monotonic() >= next_scan:
                 report.update(queue_counts(root))

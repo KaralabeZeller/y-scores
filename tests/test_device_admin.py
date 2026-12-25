@@ -150,6 +150,47 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(error.exception.code,403); error.exception.close()
         self.server.device.apply.assert_not_called()
 
+    def test_reolink_requires_installed_unit_and_panel(self):
+        from unittest.mock import patch
+        import device_admin
+        root = Path(self.tmp.name)
+        unit, panel = root/'camera.service', root/'camera.js'
+        with patch.object(device_admin, 'REOLINK_UNIT', unit), patch.object(device_admin, 'REOLINK_PANEL', panel):
+            panel.write_bytes(b'// camera')
+            self.assertFalse(device_admin.reolink_installed())
+            with self.assertRaises(ValueError):
+                device_admin.camera_request({'action': 'read'})
+            cookie = self.login()
+            with self.assertRaises(HTTPError) as error:
+                self.request('/api/reolink/panel.js', cookie=cookie)
+            self.assertEqual(error.exception.code, 404)
+            error.exception.close()
+            unit.touch()
+            with self.request('/api/reolink/panel.js', cookie=cookie) as response:
+                self.assertEqual(response.read(), b'// camera')
+            panel.unlink()
+            self.assertFalse(device_admin.reolink_installed())
+
+    def test_video_preview_stream(self):
+        from unittest.mock import patch
+        import video_recorder
+        path = '/api/video/preview'
+        self.server.device = Device(Path(self.tmp.name)/'config.json', 'https://example.invalid', ROOT/'fonts')
+        with self.assertRaises(HTTPError) as error:
+            self.request(path, {})
+        self.assertEqual(error.exception.code, 401)
+        error.exception.close()
+        cookie = self.login()
+        with video_recorder.PREVIEW_LOCK, self.assertRaises(HTTPError) as error:
+            self.request(path, {}, cookie)
+        self.assertEqual(error.exception.code, 409)
+        error.exception.close()
+        with patch.object(video_recorder, 'preview_frames', return_value=(x for x in [b'a', b'b'])):
+            with self.request(path, {}, cookie) as response:
+                self.assertEqual(response.headers['Cache-Control'], 'no-store')
+                self.assertEqual(response.read(), b'YQ==\nYg==\n')
+        self.assertFalse(video_recorder.PREVIEW_LOCK.locked())
+
     def test_video_controls_require_login_and_csrf_and_preserve_scoreboard_settings(self):
         from unittest.mock import patch
         import time

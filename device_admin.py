@@ -23,6 +23,7 @@ from live_scoreboard import Feed, Renderer
 from device_model import DEFAULTS, validate_config, save_config
 from device_screens import Screens
 import display_test
+import base64
 import video_recorder
 import network_diagnostics
 from device_identity import Identity
@@ -39,6 +40,35 @@ from update_local import status as update_status, deferred, defer
 ROOT=Path(__file__).resolve().parent
 LOG=logging.getLogger('device')
 CLOUD_MODES={'match','court','schedule'}
+
+REOLINK_PANEL = Path('/opt/y-scores/reolink/camera.js')
+REOLINK_UNIT = Path('/etc/systemd/system/y-scores-reolink.service')
+REOLINK_SOCKET = '/run/y-scores-reolink/control.sock'
+
+
+def reolink_installed():
+    return REOLINK_UNIT.is_file() and REOLINK_PANEL.is_file()
+
+
+def camera_request(payload):
+    if not reolink_installed():
+        raise ValueError('Reolink module missing')
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(23)
+            client.connect(REOLINK_SOCKET)
+            client.sendall(json.dumps(payload).encode() + b'\n')
+            with client.makefile('rb') as stream:
+                size = int.from_bytes(stream.read(4), 'big')
+                if not 0 < size <= 12 * 1024 * 1024:
+                    raise ValueError('Camera unavailable or command rejected')
+                body = stream.read(size)
+                if len(body) != size:
+                    raise ValueError('Incomplete camera response')
+                return body if payload['action'] == 'snap' else json.loads(body)
+    except (OSError, AttributeError):
+        raise ValueError('Reolink service unavailable') from None
+
 
 class PlatformRequired(ValueError):
     pass
@@ -457,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status); self.send_header('Content-Type',content_type)
         self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
-        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'")
         if cookie: self.send_header('Set-Cookie',cookie)
         self.end_headers(); self.wfile.write(body)
     def authorized(self):
@@ -501,6 +531,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, self.server.device.friendly_overlay())
         if not self.authorized(): return
         try:
+            if route.path == '/api/reolink/panel.js':
+                if not reolink_installed():
+                    return self.send(404, {'error':'Module missing'})
+                return self.send(200, REOLINK_PANEL.read_bytes(), 'text/javascript; charset=utf-8')
             if route.path == '/api/video':
                 return self.send(200, video_recorder.status(self.server.device.path.parent))
             if route.path == '/api/prepared-roster':
@@ -531,7 +565,7 @@ class Handler(BaseHTTPRequestHandler):
             if route.path == '/api/overlay-link':
                 return self.send(200, {'path': '/overlay#' + self.server.device.overlay_key(create=True)})
             if route.path=='/api/session': return self.send(200,{'csrfToken':self.server.auth.csrf(self.headers.get('Cookie')), 'retryIds':True})
-            if route.path=='/api/setup': return self.send(200,dict(identity=self.server.identity.public(),platform=self.server.platform.public(),network=self.server.network.status(),access=self.server.access()))
+            if route.path=='/api/setup': return self.send(200,dict(reolink=reolink_installed(),identity=self.server.identity.public(),platform=self.server.platform.public(),network=self.server.network.status(),access=self.server.access()))
             if route.path=='/api/network/monitor': return self.send(200,network_diagnostics.monitor())
             if route.path=='/api/network/scan-usb': return self.send(200,self.server.network.request('scan-usb'))
             if route.path=='/api/network/scan': return self.send(200,self.server.network.request('scan'))
@@ -541,6 +575,61 @@ class Handler(BaseHTTPRequestHandler):
         except PlatformRequired as error: self.send(403,{'error':str(error)})
         except ValueError as error: self.send(400,{'error':str(error)})
         except Exception as error: self.send(502,{'error':'Y-Sports unavailable: '+str(error)})
+    def camera_live(self):
+        if not reolink_installed():
+            return self.send(404, {'error':'Unavailable'})
+        started = False
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(12)
+                client.connect(REOLINK_SOCKET)
+                client.sendall(b'LIVE\n')
+                while chunk := client.recv(65536):
+                    if not self.server.auth.valid(self.headers.get('Cookie')):
+                        break
+                    if not started:
+                        self.close_connection = True
+                        self.connection.settimeout(4)
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'video/mp4')
+                        self.send_header('Cache-Control', 'no-store')
+                        self.send_header('Connection', 'close')
+                        self.end_headers()
+                        started = True
+                    self.wfile.write(chunk)
+        except OSError:
+            pass
+        if not started:
+            self.send(503, {'error':'Stream unavailable'})
+
+    def video_preview(self):
+        if not video_recorder.PREVIEW_LOCK.acquire(False):
+            return self.send(409, {'error':'busy'})
+        streaming = False
+        try:
+            frames = video_recorder.preview_frames(self.server.device.path.parent)
+            try:
+                for frame in frames:
+                    if not streaming:
+                        self.close_connection = True
+                        self.connection.settimeout(3)
+                        streaming = True
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/plain; charset=us-ascii')
+                        self.send_header('Cache-Control', 'no-store')
+                        self.send_header('X-Content-Type-Options', 'nosniff')
+                        self.send_header('Connection', 'close')
+                        self.end_headers()
+                    self.wfile.write(base64.b64encode(frame) + b'\n')
+            finally:
+                frames.close()
+        except (ValueError, OSError):
+            pass
+        finally:
+            video_recorder.PREVIEW_LOCK.release()
+        if not streaming:
+            self.send(503, {'error':'unavailable'})
+
     def do_POST(self):
         if not self.host_allowed(): return
         if self.headers.get('Content-Type','').split(';')[0]!='application/json' or self.headers.get('X-Scoreboard-Request')!='1':
@@ -549,6 +638,15 @@ class Handler(BaseHTTPRequestHandler):
         if origin and (urlsplit(origin).scheme!='http' or urlsplit(origin).netloc!=self.headers.get('Host')): return self.send(403,{'error':'Cross-origin request blocked'})
         try:
             size=int(self.headers.get('Content-Length','0'))
+            if self.path == '/api/reolink/events':
+                if not self.authorized(): return
+                csrf = self.server.auth.csrf(self.headers.get('Cookie'))
+                if not csrf or not secrets.compare_digest(csrf,self.headers.get('X-Scoreboard-CSRF','')):
+                    return self.send(403, {'error':'Refresh the local admin session'})
+                if not 0 < size <= 400000: raise ValueError('Invalid event size')
+                event = json.loads(self.rfile.read(size))
+                if not isinstance(event, dict): raise ValueError('Invalid event')
+                return self.send(200, camera_request(dict(action='events', event=event)))
             if not 0<size<=8192: raise ValueError('Invalid request size')
             value=json.loads(self.rfile.read(size))
             if not isinstance(value,dict): raise ValueError('Expected a JSON object')
@@ -562,6 +660,12 @@ class Handler(BaseHTTPRequestHandler):
             csrf=self.server.auth.csrf(self.headers.get('Cookie'))
             if not csrf or not secrets.compare_digest(csrf,self.headers.get('X-Scoreboard-CSRF','')):
                 return self.send(403,{'error':'Refresh the local admin session'})
+            if self.path == '/api/reolink/live':
+                return self.camera_live()
+            if self.path == '/api/reolink/snapshot':
+                return self.send(200, camera_request({'action':'snap'}), 'image/jpeg')
+            if self.path == '/api/video/preview':
+                return self.video_preview()
             key = self.headers.get('X-Scoreboard-Request-ID')
             if key and self.path not in ('/api/logout','/api/admin-pin','/api/video/source'):
                 entry, first = self.server.auth.begin_request(csrf, key, self.path, value)
@@ -577,6 +681,10 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.device.lock: self.server.device.update_reserved_until=0
                 return self.send(200,{'ok':True})
             if self.path not in ('/api/logout',): self.server.device.guard_update()
+            if self.path == '/api/reolink':
+                if value.get('action') == 'snap':
+                    return self.send(400, {'error':'Use snapshot route'})
+                return self.send(200, camera_request(value))
             if self.path=='/api/admin-pin':
                 self.server.auth.change_pin(value.get('current'),value.get('new'),self.client_address[0])
                 return self.send(200,{'ok':True},cookie='session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0')

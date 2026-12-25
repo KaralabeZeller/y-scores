@@ -74,6 +74,8 @@ def request(peer,path,payload=b'',folder=None,limit=None,report=None):
             report.update(target=host, phase='copy',size=size,done=0,speed=0,eta=None)
             with (folder/'video.ts').open('rb') as src:
                 while block := src.read(min(128*1024,rate)):
+                    if not folder.is_dir():
+                        raise OSError('Local segment removed')
                     conn.send(block)
                     checksum.update(block)
                     done = src.tell()

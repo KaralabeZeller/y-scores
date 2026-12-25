@@ -168,6 +168,19 @@ class RecorderTests(unittest.TestCase):
         (folder/'video.ts').write_bytes(b'video')
         return folder
 
+    def test_cleanup_all_closes_open_segment(self):
+        session = '20261221T090000Z-' + 'b'*32
+        preview, _ = video.inventory(self.root, session, {})
+        video.write_json(self.root/'video-status.json', dict(at=time.time(), cleanup=preview))
+        video.request_cleanup(dict(scope='all', token=preview['all']['token'], confirm=True, confirmAll=True))
+        report = {}
+        with patch.object(video, 'Capture') as capture:
+            capture.close.side_effect = lambda: self.segment(1, session=session)
+            video.process_cleanup(self.root, session, report, capture)
+            capture.close.assert_called_once()
+        self.assertTrue(report['cleanupResult']['closed'])
+        self.assertEqual(report['cleanupResult']['removed'], 1)
+
     def test_cleanup_scopes(self):
         for scope in video.SCOPES:
             with self.subTest(scope=scope), tempfile.TemporaryDirectory() as temp:
@@ -175,19 +188,25 @@ class RecorderTests(unittest.TestCase):
                 ready = self.segment(1, root=root)
                 verified = self.segment(2, 'verified', root=root)
                 live = '20261221T090000Z-' + 'b'*32
-                protected = [self.segment(3, root=root), self.segment(4, session=live, root=root),
-                             self.segment(5, 'part', root=root)]
+                closed = self.segment(4, session=live, root=root)
+                uploaded = self.segment(6, 'verified', session=live, root=root)
+                protected = [self.segment(3, root=root), self.segment(5, 'part', root=root)]
                 report = dict(uploading=True, segment=protected[0].stem)
                 preview, _ = video.inventory(root, live, report)
-                self.assertEqual(preview['all']['bytes'], 14)
+                self.assertEqual(set(preview), {'verified','all'})
+                self.assertEqual(preview['all']['bytes'], 35)
+                self.assertEqual(preview['verified']['count'], 2)
                 video.write_json(self.root/'video-status.json', dict(at=time.time(), cleanup=preview))
-                job = video.request_cleanup(dict(scope=scope, token=preview[scope]['token'], confirm=True))
+                job = video.request_cleanup(dict(scope=scope, token=preview[scope]['token'], confirm=True, confirmAll=scope=='all'))
                 video.process_cleanup(root, live, report)
                 self.assertEqual(report['cleanupResult']['id'], job['id'])
                 self.assertEqual(report['cleanupResult']['removed'], preview[scope]['count'])
                 self.assertEqual(ready.exists(), scope=='verified')
-                self.assertEqual(verified.exists(), scope=='pending')
-                self.assertTrue(all((p/'video.ts').exists() for p in protected))
+                self.assertFalse(verified.exists())
+                self.assertFalse(uploaded.exists())
+                self.assertEqual(closed.exists(), scope=='verified')
+                self.assertEqual(protected[0].exists(), scope=='verified')
+                self.assertTrue((protected[1]/'video.ts').exists())
 
     def test_cleanup_rejects_unconfirmed_stale_and_unrelated_files(self):
         first = self.segment(1)
@@ -199,7 +218,9 @@ class RecorderTests(unittest.TestCase):
         data = dict(scope='all', token=preview['all']['token'])
         with self.assertRaises(ValueError):
             video.request_cleanup(data)
-        video.request_cleanup(dict(data, confirm=True))
+        with self.assertRaises(ValueError):
+            video.request_cleanup(dict(data, confirm=True))
+        video.request_cleanup(dict(data, confirm=True, confirmAll=True))
         second = self.segment(3)
         report = {}
         video.process_cleanup(self.root, None, report)

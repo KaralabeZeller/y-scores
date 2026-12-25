@@ -1,0 +1,25 @@
+[Unit]
+Description=Y-Scores optional Reolink camera controls
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=ys-reolink
+Group=yscores
+LoadCredential=camera.json:/etc/y-scores-reolink.json
+StateDirectory=y-scores-reolink
+StateDirectoryMode=0700
+RuntimeDirectory=y-scores-reolink
+RuntimeDirectoryMode=0750
+UMask=0007
+ExecStart=/usr/bin/python3 -IB /opt/y-scores/reolink/reolink_camera.py
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

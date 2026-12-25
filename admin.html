@@ -38,6 +38,7 @@
       <button class="nav-item" data-view="account" data-i18n="accountNav" type="button">Y-Sports account</button>
       <span class="nav-label" data-i18n="maintenanceGroup">Maintenance</span>
       <button class="nav-item" data-view="software" data-i18n="softwareNav" type="button">Software</button>
+      <button class="nav-item" id="cameraNav" data-view="reolink" type="button" hidden>Reolink</button>
       <div class="sidebar-foot"><span data-i18n="localDevice">Local device</span><br><span id="sidebarVersion">—</span></div>
     </nav></aside>
     <main class="workspace">
@@ -136,10 +137,15 @@
         </div>
       </section>
 
+      <section data-page="reolink" hidden>
+      </section>
       <section data-page="video" hidden>
         <div class="section">
           <h2 data-i18n="videoStatus">Recorder status</h2>
           <p id="videoState" role="status"></p>
+          <button type="button" class="secondary" id="vPreview">Preview video (10 seconds)</button>
+          <p id="previewStatus" class="hint" role="status"></p>
+          <img id="previewImage" hidden alt="" style="width:100%;height:auto">
           <p id="vBind" hidden></p>
           <div class="videoMetrics" id="videoMetrics" hidden>
             <div><span data-i18n="vSession"></span><strong id="vDuration"></strong><small id="vBytes"></small></div>
@@ -165,7 +171,6 @@
               <label for="cleanupScope" data-i18n="cleanupSelect"></label>
               <select id="cleanupScope">
                 <option value="verified" data-i18n="cleanupVerified"></option>
-                <option value="pending" data-i18n="cleanupPending"></option>
                 <option value="all" data-i18n="cleanupAll"></option>
               </select>
               <p id="cleanupSize"></p>

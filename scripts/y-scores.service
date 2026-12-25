@@ -7,7 +7,7 @@ After=network-online.target
 Type=simple
 User=yscores
 Group=yscores
-SupplementaryGroups=gpio
+SupplementaryGroups=gpio video
 WorkingDirectory=/opt/y-scores/current
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=Y_SCORES_STATE_DIR=/var/lib/y-scores

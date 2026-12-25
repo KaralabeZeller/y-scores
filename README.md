@@ -469,7 +469,92 @@ display report. It still falls back to the logo when platform access is lost.
 Use the normal installer and rollback procedure; preserve device identity, PIN,
 settings and `/etc/y-scores.env`. Do not unpair or delete state for this symptom.
 
+## Optional Reolink controls
+
+This is a separate systemd service. The normal install and video installer
+do not install it. Other Pis need no camera profile, driver or extra daemon.
+Install an admin release with the Reolink menu hook first. From a full
+source checkout on the target Pi run:
+
+```sh
+sudo python3 scripts/install-reolink.py
+systemctl status y-scores-reolink.service
+```
+
+Installation requires no camera connection or credentials. Open **Reolink**
+in the admin on a trusted private network. The local admin uses HTTP, so use
+a protected connection such as an SSH tunnel on untrusted networks. Enable
+HTTPS CGI on the camera and enter its LAN IPv4 address, independently verified
+SHA-256 certificate fingerprint, camera username and password. **Sign in and
+save** verifies the camera over pinned HTTPS before replacing the stored login.
+**Change camera login** updates what the Pi uses, without resetting the camera.
+Show/hide applies only to a newly typed password. Existing passwords are never
+sent back to the browser.
+
+The Reolink page uses one live viewer at a time. Enable camera RTSP on port
+554 and use the H.264 substream. FFmpeg on the Pi forwards video without audio
+or transcoding. The browser needs Media Source Extensions with H.264 support.
+If startup fails the page falls back to snapshots. Leaving the page stops
+the preview. The separate Video preview still runs for ten seconds.
+
+Under **Reolink → Motion**, draw minimum and maximum example boxes and
+enable detection on one device. The browser samples live video once a second
+while visible. It compares bounding-box area across the entire scene.
+Keep the device unlocked. Re-enable after reloading. Alerts are silent and
+appear in the open page only. The Pi stores up to 200 events with boxed
+start and end JPEGs in the Reolink service state directory (motion.sqlite3).
+Stop detection before clearing the gallery. This never deletes video.
+Update both the admin and Reolink service for gallery support.
+
+The service stores the reusable login as plaintext in a private 0600 file
+at /var/lib/y-scores-reolink/login.json in its systemd StateDirectory (0700).
+Protect the Pi's storage and backups. Root policy lives in
+/etc/y-scores-reolink.json (0600) and reaches the service via LoadCredential.
+The admin forwards requests through /run/y-scores-reolink/control.sock.
+The menu requires both the installed unit and panel script. If the service is
+stopped, the menu stays visible but requests report unavailable.
+
+Rerun the installer to upgrade without replacing the login. To uninstall run
+`sudo python3 scripts/install-reolink.py --remove`, then refresh the page.
+The login and policy remain for reinstallation. Remove both separately when
+retiring the Pi. Reinstall from the previous checkout to roll back.
+Run module tests with `python3 -m unittest discover -s modules/reolink`.
+
+Reload the admin page. Reolink uses channel 0 on the configured camera, which
+may differ from the Video source. While visible, the page requests successive
+JPEG snapshots. Each Apply writes that section and reads it back. Depending on
+firmware, available settings include infrared Auto/Off, spotlight state and
+brightness, image adjustments and stitching. Use Reload to discard edits.
+
+Light separates infrared Auto/Off from spotlight Off, On now, Smart night
+and Timer. Times use the camera clock and can cross midnight. Storage shows
+camera card usage separately from Pi recordings. In /etc/y-scores-reolink.json
+set `"fingerprint"` to the camera's lowercase SHA-256 hex without colons for
+device-specific overrides. Set `"schedule_mode": 2` only for firmware confirmed
+to use 2 instead of the default 3. To permit **permanent erasure**
+of the camera card, verify the single storage ID on a standalone camera first,
+then add `"sd_id": 0` using its actual numeric ID. Never use an NVR. For Duo
+firmware whose own web client uses the volume number as the format ID, also
+set `"sd_use_number": true` after verifying that mapping. This requires a
+single mounted volume of storage type 2 with a matching number and no conflicting
+ID. The number identifies the slot, so verify the inserted card before erasing.
+Remove both SD options to disable formatting. Typing FORMAT requests a full format.
+Check the result in the camera before retrying. Pi recordings are separate.
+Restart y-scores-reolink.service after editing this policy.
+
 ## Optional court video recorder (Pi 5, dedicated drive installation)
+
+In **Video → Recorder status**, select **Preview video (10 seconds)** after saving the camera.
+One signed-in viewer at a time can see silent, full-resolution JPEG frames at up to 4 fps.
+Allow up to 12 seconds for the first frame. Stop the preview early with **Stop preview**
+or leave Video. No preview files are saved or queued for delivery.
+
+During capture the preview reads the ongoing recording, so it can lag behind live action
+or wait for a keyframe. Otherwise it opens the saved USB or network input temporarily.
+An idle RTMP listener needs the camera to publish during that window. Stop an idle preview
+before starting a recording so the USB device or listening port is free. On upgrade install
+the updated y-scores.service unit and restart the admin service for USB video group access.
+
 
 The separate `y-scores-video.service` copies one encoded camera stream with FFmpeg.
 Use H.264 with AAC or no audio, and a keyframe every 1–2 seconds. It keeps the
@@ -569,10 +654,7 @@ expect a backlog. A failed transfer can restart from the segment boundary.
 Nothing automatically deletes footage. After checking the archive, open
 **Video → Free up recording storage** and keep **Verified uploads only**
 selected. Review the eligible segment count and estimated size, then confirm
-deletion from the Pi. Pending-only and all-segment cleanup can permanently
-erase footage that has never been uploaded. Remote copies are unchanged.
-Active recording sessions and current transfers are excluded. Switch to Off
-to finish an active session before cleaning its segments. If the list changes,
+deletion from the Pi. **All (development use only)** requires a second confirmation and deletes local video including pending uploads, transfers and the current recording. Capture briefly closes and starts a new session if enabled. Data already sent cannot be recalled. Review this option before production use. If the list changes,
 review the refreshed totals before retrying. The controls require the updated
 admin and video worker (rerun the video installer with the original storage option).
 Capture pauses below 2 GiB free on an SSD or 10 GiB on system storage. If the SSD

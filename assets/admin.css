@@ -399,3 +399,5 @@ body:has(.login:not([hidden])) { min-height:100vh; background:var(--bg) }
   #manualTeams .score-row button { font-size:15px; padding:6px; min-width:0 }
   #manualTeams .manual-team button { width:100%; padding-inline:4px }
 }
+
+.nav-item[data-view=reolink] { --icon:url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABIAAAAVCAYAAABLy77vAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAEHSURBVDhPrZO9agJBFEaPpBFsLdIIpk2bxtLCytpGCfgQEsSfRBERRMQHsPIlUhlDsLUWhAjJSyQGApELMzJeZs2syQdfs/fMmd1hByAJFAKbA1JEJAv8xOgnMAXSfxXZvgFX/yGSroCLKFEfyEe0CrwqvhQluj28qz8Z4MPhZ3YQVyRZOPyLfRhXlAA2Dv9oB3FEImkovmuHWrQGnoEnoGYWXwNzYKvYnVnvFelODFcGvtVMNjrkN5F0bNiKkX0Bd65EcgksVd89spHh5c4d/dGnIudS98iGGgyNnIGWDTQUGjkLLZNrdFZ8n9nTUGiaHllHQ6Fpe2T3GgrNg0fW0lBoboCi2z15C6OBM13YxAAAAABJRU5ErkJggg==") }

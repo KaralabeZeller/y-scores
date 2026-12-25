@@ -30,7 +30,8 @@ function renderNavigation(requested,focus=false){
 
   if(!setupState)return;
   const onboarding=!setupState.identity.setupComplete;
-  const allowed=onboarding?['network','device','account']:views;
+  $('cameraNav').hidden=onboarding||!setupState.reolink;
+  const allowed=onboarding?['network','device','account']:setupState.reolink?[...views,'reolink']:views;
   if(!navigationReady){activeView=location.hash.slice(1)|| (onboarding?'network':'display');navigationReady=true}
   if(requested)activeView=requested;
   if(!allowed.includes(activeView))activeView=onboarding?'network':'display';
@@ -47,6 +48,8 @@ function renderNavigation(requested,focus=false){
     button.disabled=!allowed.includes(button.dataset.view)||(onboarding&&button.dataset.view==='account'&&!setupState.identity.locked);
     if(button.dataset.view===activeView)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');
   });
+  if(activeView!=='reolink')window.reolinkPanel?.stopCamera();
+  else if(previousView!=='reolink')loadCameraPanel();
   const copy=setupCopy[language];
   $('pageTitle').textContent=copy[activeView+'Nav'];$('pageDescription').textContent=copy.viewDescriptions[activeView];
   $('headerDeviceName').textContent=setupState.identity.name||'Y-Scores';
@@ -57,6 +60,8 @@ function renderNavigation(requested,focus=false){
       -(strip.clientWidth-tab.offsetWidth)/2;
   }
   if(location.hash!=='#'+activeView)history.replaceState(null,'','#'+activeView);
+  if(activeView!=='video'&&previewController)stopPreview();
+  $('vPreview').textContent=previewController?copy.vStopPreview:copy.vPreview;
   if(activeView==='video'&&focus)refreshVideo();
   if(activeView!=='network')$('hotspotAccess').open=false;
   renderGuide();
@@ -204,6 +209,8 @@ Object.assign(uiCopy.en,{
   vConnect:'Test connection',vUpload:'Test upload',vProbeHint:'Test upload leaves a small test file in the folder. Tests do not save changes or send queued video.',vTesting:'Testing…',vChecked:'Connection successful',vUploaded:'Test file uploaded and verified',
   vSession:'Current recording',vStorage:'Recording storage',vQueue:'Upload queue',vVerified:'verified locally',vParts:'segments',
   vCheck:'Verifying',vMatch:'Match',vUpdated:'Last report',vLast:'Last verified',vCamera:'Camera input',
+  vPreview:'Preview video (10 seconds)',vStopPreview:'Stop preview',vConnecting:'Connecting to the saved camera…',vLive:'Saved camera · 10 seconds',
+  vBusyPreview:'Another preview is running. Try again shortly.',vNoPreview:'Preview unavailable or interrupted. Check the saved camera and connection, then try again.',
   vCourt:'Court ID',vInput:'Connection',vSource:'Camera or listener URL',
   vWebcam:'USB camera or phone (UVC)',vUsbNone:'Connect a webcam or select Webcam in the phone’s USB options. Use a data cable.',vUsbMissing:'Disconnected',vUsbUpdate:'Start or update the video worker for USB support.',vUsbPick:'Select a camera',vUrlRequired:'Enter the camera URL.',
   vDelivery:'Footage delivery',vDeliveryHelp:'Send original video and match metadata for remote production. Local mode keeps queued files locally. A transfer in progress finishes at its original destination.',
@@ -233,6 +240,8 @@ Object.assign(uiCopy.es,{
   vConnect:'Probar conexión',vUpload:'Probar subida',vProbeHint:'La prueba deja un archivo pequeño. No guarda cambios ni envía vídeos.',vTesting:'Probando…',vChecked:'Conexión correcta',vUploaded:'Archivo subido y verificado',
   vSession:'Grabación actual',vStorage:'Almacenamiento',vQueue:'Cola de subida',vVerified:'verificados localmente',vParts:'segmentos',
   vCheck:'Verificando',vMatch:'Partido',vUpdated:'Último informe',vLast:'Última verificación',vCamera:'Entrada de cámara',
+  vPreview:'Vista previa (10 segundos)',vStopPreview:'Detener vista previa',vConnecting:'Conectando con la cámara guardada…',vLive:'Cámara guardada · 10 segundos',
+  vBusyPreview:'Hay otra vista previa en curso. Inténtalo en unos segundos.',vNoPreview:'Vista previa interrumpida o no disponible. Comprueba la cámara guardada y la conexión e inténtalo de nuevo.',
   vCourt:'ID de cancha',vInput:'Conexión',vSource:'URL de cámara o recepción',
   vWebcam:'Cámara o teléfono USB (UVC)',vUsbNone:'Conecta una cámara o selecciona Cámara web en las opciones USB del teléfono. Usa un cable de datos.',vUsbMissing:'Desconectada',vUsbUpdate:'Inicia o actualiza el servicio de video para usar USB.',vUsbPick:'Selecciona una cámara',vUrlRequired:'Introduce la URL de la cámara.',
   vDelivery:'Envío de vídeo',vDeliveryHelp:'Envía el vídeo original y los datos del partido para producción remota. El modo local conserva la cola localmente. La transferencia en curso termina en su destino original.',
@@ -424,9 +433,9 @@ Object.assign(uiCopy.en,{
   sessionLoading:'Loading…',
   retrying:'Reconnecting to the scoreboard…',unconfirmed:'No confirmation from the scoreboard. Check the current state before trying again.',
   cleanupTitle:'Free up recording storage',cleanupSelect:'Local segments to delete',
-  cleanupHelp:'Only deletes local copies on this Pi. Active sessions and transfers are excluded. Check your archive first.',
-  cleanupVerified:'Verified uploads only',cleanupPending:'Pending uploads only',cleanupAll:'All eligible segments',
-  cleanupRisk:'Pending footage may be the only copy. Deleting it cancels its upload.',
+  cleanupHelp:'Only local Pi video is deleted. Remote copies and camera SD recordings stay intact.',
+  cleanupVerified:'Verified uploads only',cleanupAll:'All (development use only)',
+  cleanupRisk:'All includes unuploaded footage that may be your only copy. Includes active recordings and transfers.',cleanupActive:'plus current recording',cleanupFinal:'Delete ALL local video, including the current recording and pending uploads? This cannot be undone. Recording will briefly stop and restart if enabled. Data already sent cannot be recalled.',
   cleanupDelete:'Delete from Pi…',cleanupConfirm:'Permanently delete from the Pi?',
   cleanupRunning:'Waiting for the recorder…',cleanupStale:'The selection changed. Review the updated list and try again.',
   cleanupDone:'Deleted',cleanupSkipped:'Skipped',cleanupTimeout:'Result unavailable. Check the storage totals before retrying.'
@@ -435,9 +444,9 @@ Object.assign(uiCopy.es,{
   sessionLoading:'Cargando…',
   retrying:'Reconectando con el marcador…',unconfirmed:'El marcador no confirmó la operación. Revisa el estado antes de reintentar.',
   cleanupTitle:'Liberar espacio de grabación',cleanupSelect:'Segmentos locales a eliminar',
-  cleanupHelp:'Solo se eliminan copias locales de esta Pi. Se excluyen sesiones y transferencias activas. Revisa tu respaldo primero.',
-  cleanupVerified:'Solo subidas verificadas',cleanupPending:'Solo subidas pendientes',cleanupAll:'Todos los segmentos disponibles',
-  cleanupRisk:'Las grabaciones pendientes podrían ser la única copia. Al eliminarlas se cancela su subida.',
+  cleanupHelp:'Solo elimina videos locales de la Pi. Se conservan las copias remotas y la SD de la cámara.',
+  cleanupVerified:'Solo subidas verificadas',cleanupAll:'Todos (solo para desarrollo)',
+  cleanupRisk:'Todos incluye grabaciones sin subir que podrían ser tu única copia. Incluye grabaciones y transferencias activas.',cleanupActive:'más la grabación actual',cleanupFinal:'¿Eliminar TODOS los videos locales, incluida la grabación actual y las subidas pendientes? No se puede deshacer. La grabación se interrumpirá brevemente y se reanudará si está activada. Los datos enviados se conservan.',
   cleanupDelete:'Eliminar de la Pi…',cleanupConfirm:'¿Eliminar permanentemente de la Pi?',
   cleanupRunning:'Esperando al grabador…',cleanupStale:'La selección cambió. Revisa la lista actualizada y vuelve a intentar.',
   cleanupDone:'Eliminados',cleanupSkipped:'Omitidos',cleanupTimeout:'Resultado no disponible. Revisa el espacio antes de reintentar.'
@@ -446,22 +455,23 @@ let cleanupPreview=null, cleanupJob=null;
 function showCleanup(){
   const c=setupCopy[language], scope=$('cleanupScope').value, item=cleanupPreview?.[scope];
   $('vCleanup').hidden=!item&&!cleanupJob;
-  $('cleanupSize').textContent=item?item.count+' '+c.vParts+' · '+videoSize(item.bytes):'';
+  $('cleanupSize').textContent=item?item.count+' '+c.vParts+' · '+videoSize(item.bytes)+(item.active?' · '+c.cleanupActive:''):'';
   $('cleanupWarning').hidden=scope==='verified';
-  $('cleanupDelete').disabled=!item?.count||!!cleanupJob;
+  $('cleanupDelete').disabled=!(item?.count||item?.active)||!!cleanupJob;
   $('cleanupScope').disabled=!!cleanupJob;
 }
 $('cleanupScope').onchange=showCleanup;
 $('cleanupDelete').onclick=async()=>{
   const scope=$('cleanupScope').value, item=cleanupPreview?.[scope], c=setupCopy[language];
-  if(!item?.count||cleanupJob)return;
+  if(!(item?.count||item?.active)||cleanupJob)return;
   if(!confirm([c.cleanupConfirm,$('cleanupScope').selectedOptions[0].textContent,
     $('cleanupSize').textContent,scope==='verified'?c.cleanupHelp:c.cleanupRisk].join('\n')))return;
+  if(scope==='all'&&!confirm(c.cleanupFinal))return;
   const job=cleanupJob={started:Date.now()};
   $('cleanupFeedback').textContent=c.cleanupRunning;
   showCleanup();
   try{
-    const result=await api('/api/video/cleanup',{scope,token:item.token,confirm:true});
+    const result=await api('/api/video/cleanup',{scope,token:item.token,confirm:true,confirmAll:scope==='all'});
     job.id=result.id;
     refreshVideo();
   }catch(e){
@@ -471,7 +481,59 @@ $('cleanupDelete').onclick=async()=>{
     showCleanup();
   }
 };
+let previewController;
+function stopPreview(message=''){
+  previewController?.abort();
+  previewController=null;
+  $('previewImage').hidden=true;
+  $('previewImage').removeAttribute('src');
+  $('previewStatus').textContent=message;
+  $('vPreview').textContent=setupCopy[language].vPreview;
+}
+window.addEventListener('pagehide',()=>stopPreview());
+$('vPreview').onclick=async()=>{
+  if(previewController)return stopPreview();
+  const c=setupCopy[language], controller=new AbortController(), image=$('previewImage');
+  controller.signal.addEventListener('abort',()=>clearTimeout(timer));
+  previewController=controller;
+  $('vPreview').textContent=c.vStopPreview;
+  $('previewStatus').textContent=c.vConnecting;
+  let timer=setTimeout(()=>stopPreview(c.vNoPreview),15000), started=0;
+  try{
+    const response=await fetch('/api/video/preview',{method:'POST',cache:'no-store',signal:controller.signal,
+      headers:{'Content-Type':'application/json','X-Scoreboard-Request':'1','X-Scoreboard-CSRF':csrfToken},body:'{}'});
+    if(controller.signal.aborted)return;
+    if(response.status===401)return lock();
+    if(response.status===409)return stopPreview(c.vBusyPreview);
+    if(!response.ok)throw Error();
+    const reader=response.body.getReader(), decoder=new TextDecoder();
+    let tail='';
+    while(!controller.signal.aborted){
+      const {value,done}=await reader.read();
+      if(done||controller.signal.aborted)break;
+      const lines=(tail+decoder.decode(value)).split('\n');
+      tail=lines.pop();
+      if(!lines.length)continue;
+      if(!started){
+        started=performance.now();
+        clearTimeout(timer);
+        timer=setTimeout(()=>stopPreview(),10000);
+        $('previewStatus').textContent=c.vLive;
+        image.hidden=false;
+      }
+      image.src='data:image/jpeg;base64,'+lines.pop();
+    }
+  }catch(error){
+    // A lost stream can be restarted from the preview button.
+  }finally{
+    clearTimeout(timer);
+    if(previewController===controller)stopPreview(started&&performance.now()-started>=9500?'':c.vNoPreview);
+  }
+};
+
 function resetVideo(){
+  window.reolinkPanel?.stopCamera();
+  stopPreview();
   cleanupJob=cleanupPreview=usbCameras=null;
   $('cleanupFeedback').textContent='';
   $('cleanupScope').value='verified';
@@ -1317,3 +1379,23 @@ $('speedForm').onsubmit=async e=>{
   finally{testingSpeed=select.disabled=$('speedStart').disabled=false}
 };
 setInterval(refreshRadios,6000);
+
+Object.assign(setupCopy.en,{reolinkNav:'Reolink',cameraReload:'Reload settings'});
+Object.assign(setupCopy.es,{reolinkNav:'Reolink',cameraReload:'Recargar ajustes'});
+setupCopy.en.viewDescriptions.reolink='Adjust the camera while watching live snapshots.';
+setupCopy.es.viewDescriptions.reolink='Ajusta la cámara con imágenes en directo.';
+
+let cameraLoading=false;
+function loadCameraPanel(){
+  if(window.reolinkPanel)return window.reolinkPanel.startCamera();
+  if(cameraLoading)return;
+  cameraLoading=true;
+  const script=document.createElement('script');
+  script.src='/api/reolink/panel.js';
+  script.onload=()=>{cameraLoading=false};
+  script.onerror=()=>{
+    cameraLoading=false;
+    document.querySelector('[data-page="reolink"]').textContent=setupCopy[language].deviceLost;
+  };
+  document.head.append(script);
+}
