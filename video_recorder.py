@@ -1,5 +1,7 @@
 """Optional single-camera recorder and on-demand admin preview."""
 import companion
+import android_camera
+from contextlib import ExitStack
 import csv
 import hashlib
 from urllib.parse import urlsplit
@@ -78,19 +80,37 @@ def usb_cameras(sysfs=Path('/sys/class/video4linux'), dev=Path('/dev')):
     return cameras
 
 
-def public_settings(config):
+def saved_inputs(config):
+    inputs = dict(config.get('savedInputs', {}))
+    source = config.get('source', '')
+    if usb_source(source):
+        inputs['usb'] = source
+    elif source.startswith(('rtsp://','rtmp://')):
+        inputs['push' if config.get('listen') else 'pull'] = source
+    return inputs
+
+
+def public_endpoint(source):
     endpoint = ''
     try:
-        url = urlsplit(config['source'])
+        url = urlsplit(source)
         if url.scheme in ('rtmp','rtsp') and url.hostname:
             host = f'[{url.hostname}]' if ':' in url.hostname else url.hostname
             endpoint = f'{url.scheme}://{host}' + (f':{url.port}' if url.port else '')
     except ValueError:
         pass
+    return endpoint
+
+
+def public_settings(config):
+    sources = saved_inputs(config)
     return dict({k: config[k] for k in ('court', 'limit', 'listen', 'provider', 'destination', 'revision')},
-                sourceEndpoint=endpoint, hasPassword=bool(config.get('smbPass')),
+                sourceEndpoint=public_endpoint(config['source']), hasPassword=bool(config.get('smbPass')),
+                inputEndpoints={k:public_endpoint(v) for k,v in sources.items() if k in ('push','pull')},
+                lastUsbDevice=sources.get('usb',''),
                 keyAccount=(config.get('key') or {}).get('client_email',''),
                 usbDevice=config['source'] if usb_source(config['source']) else '',
+                androidPhone=config['source']==android_camera.SOURCE,
                 receiver=companion.public(config.get("receiver")),
                 smbHost=config.get('smbHost', ''), smbUser=config.get('smbUser', ''),
                 hasSource=bool(config['source']), hasKey=bool(config.get('key')))
@@ -126,6 +146,13 @@ def validate_settings(state, data):
         if not isinstance(value, str) or not value.isprintable() or len(value) > 1024:
             raise ValueError('Invalid video setting')
         config[field] = value.strip()
+    remembered = saved_inputs(saved)
+    restore = data.get('restoreInput')
+    if restore is not None:
+        if (restore not in ('pull','push') or restore not in remembered or config['source']
+                or (data.get('listen') is True) != (restore=='push')):
+            raise ValueError('No matching saved input')
+        config['source'] = remembered[restore]
     if not config['source']:
         if 'source' in saved:
             config['source'] = saved['source']
@@ -135,11 +162,11 @@ def validate_settings(state, data):
     if 'source' in config:
         try:
             url = urlsplit(config['source'])
-            if not usb_source(config['source']) and (not url.hostname or url.port == 0):
+            if config['source'] != android_camera.SOURCE and not usb_source(config['source']) and (not url.hostname or url.port == 0):
                 raise ValueError
             command(config['source'], config['listen'])
         except ValueError:
-            raise ValueError('Use a USB webcam, RTSP or RTMP. Push requires RTMP.') from None
+            raise ValueError('Use a USB camera, Android phone, RTSP or RTMP. Push requires RTMP.') from None
     elif not current['hasSource'] or config['listen'] != current['listen']:
         raise ValueError('Enter the camera URL')
     if len(config['court']) > 64 or not re.fullmatch(r'[1-9][0-9]{0,5}[kKmM]', config['limit']):
@@ -190,6 +217,7 @@ def validate_settings(state, data):
             raise ValueError('Select a Google service account JSON key')
         config['key'] = {k: key[k] for k in ('type', 'client_email', 'private_key')}
         config['key']['token_uri'] = 'https://oauth2.googleapis.com/token'
+    config['savedInputs'] = saved_inputs(dict(config, savedInputs=remembered))
     return config
 
 
@@ -279,7 +307,9 @@ def wanted(mode, context):
 
 
 def camera_input(source, listen):
-    if usb_source(source) and not listen:
+    if source == android_camera.SOURCE and not listen:
+        options = ['-fflags', '+genpts', '-r', '30', '-f', 'h264', '-rw_timeout', '15000000']
+    elif usb_source(source) and not listen:
         options = ['-f', 'v4l2']
     elif source.startswith('rtsp://') and not listen:
         options = ['-rtsp_transport', 'tcp']
@@ -292,6 +322,8 @@ def camera_input(source, listen):
 
 def command(source, listen, seconds=60):
     output = ['-map', '0:a:0?', '-c', 'copy']
+    if source == android_camera.SOURCE:
+        output = ['-an', '-c:v', 'copy', '-bsf:v', 'setts=ts=N/(30*TB):duration=1/(30*TB)']
     if usb_source(source) and not listen:
         output = ['-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
                   '-crf', '23', '-force_key_frames', f'expr:gte(t,n_forced*{seconds})']
@@ -366,7 +398,7 @@ def preview_frames(state):
             '-map', '0:v:0', '-an', '-vf', 'fps=4', '-threads', '2',
             '-c:v', 'mjpeg', '-q:v', '5', '-f', 'mpjpeg', 'pipe:1']
     done = threading.Event()
-    with subprocess.Popen(args, stdin=subprocess.PIPE if folder else subprocess.DEVNULL,
+    with android_camera.connect(args) as resolved, subprocess.Popen(resolved, stdin=subprocess.PIPE if folder else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         timer = threading.Timer(12, proc.kill)
         timer.start()
@@ -453,15 +485,18 @@ def waiting_for_publisher(pid):
 class Capture:
     def __init__(self, root, args, context, court=None):
         self.folder = root / (time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + '-' + uuid4().hex + '.capture')
-        self.folder.mkdir()
         self.metadata = dict(session=self.folder.stem, courtId=court, openedAt=time.time(), contexts=[context])
-        self.save()
         self.offset = 0
         self.completed_bytes = self.segments = 0
         self.last_bytes = 0
         self.listen = '-listen' in args
         self.last_change = time.monotonic()
-        self.process = subprocess.Popen(args, cwd=self.folder, stderr=subprocess.DEVNULL)
+        with ExitStack() as resources:
+            resolved = resources.enter_context(android_camera.connect(args))
+            self.folder.mkdir()
+            self.save()
+            self.process = subprocess.Popen(resolved, cwd=self.folder, stderr=subprocess.DEVNULL)
+            self.resources = resources.pop_all()
 
     def save(self):
         write_json(self.folder / 'session.json', self.metadata)
@@ -505,6 +540,7 @@ class Capture:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+        self.resources.close()
         self.poll(self.metadata['contexts'][-1])
         recover(self.folder.parent)
 
@@ -844,7 +880,12 @@ def main():
             available = not usb_source(config['source']) or any(
                 camera['source'] == config['source'] for camera in cameras)
             if run and available and not capture and time.monotonic() >= retry:
-                capture = Capture(root, command(config['source'], config['listen']), context, config['court'])
+                try:
+                    capture = Capture(root, command(config['source'], config['listen']), context, config['court'])
+                except (ValueError, OSError):
+                    if config['source'] != android_camera.SOURCE:
+                        raise
+                    retry = time.monotonic()+5
             state = 'low' if low else 'idle'
             if not config['source']:
                 state = 'unconfigured'

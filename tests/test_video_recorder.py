@@ -227,6 +227,40 @@ class RecorderTests(unittest.TestCase):
         self.assertTrue(report['cleanupResult']['stale'])
         self.assertTrue(all(p.exists() for p in (first, second, extra)))
 
+    def test_remember_inputs_separately(self):
+        pull = 'rtsp://camera:secret@host/live'
+        push = 'rtmp://localhost/live/private-key'
+        data = dict(revision='', source=pull, court='main', provider='local', limit='1M')
+        for source in (pull, push, '/dev/video0', 'android:usb'):
+            result = video.save_settings(self.root, dict(data, source=source, listen=source==push))
+            self.assertNotIn('secret', json.dumps(result))
+            self.assertNotIn('private-key', json.dumps(result))
+            data = result['settings']
+        self.assertEqual(data['lastUsbDevice'], '/dev/video0')
+        self.assertEqual(data['inputEndpoints']['pull'], 'rtsp://host')
+        for kind,source in [('pull',pull), ('push',push)]:
+            data = video.save_settings(self.root, dict(data, source='', restoreInput=kind, listen=kind=='push'))['settings']
+            self.assertEqual(video.settings(self.root)['source'],source)
+        with self.assertRaises(ValueError):
+            video.save_settings(self.root,dict(data,source='',restoreInput='pull',listen=True))
+
+    def test_android_camera_is_distinct_from_v4l2(self):
+        data = dict(revision='', source='android:usb', court='main', provider='local', limit='1M')
+        saved = video.save_settings(self.root, data)['settings']
+        self.assertTrue(saved['androidPhone'])
+        self.assertEqual(saved['usbDevice'], '')
+        for bad in (dict(source='android:usb;noop'), dict(source='android://host'), dict(listen=True)):
+            with self.assertRaises(ValueError):
+                video.save_settings(self.root, dict(saved, source='android:usb') | bad)
+        args = video.command('android:usb', False)
+        self.assertIn('h264', args)
+        self.assertNotIn('v4l2', args)
+        with patch.object(video.android_camera, 'SERVER', self.root / 'absent'):
+            with self.assertRaises(ValueError):
+                video.Capture(self.root, args, {})
+        self.assertFalse(list(self.root.glob('*.capture')))
+        self.assertFalse(video.save_settings(self.root,dict(saved,source='/dev/video0'))['settings']['androidPhone'])
+
     def test_usb_settings_and_network_switch(self):
         source = '/dev/v4l/by-path/platform-xhci.0-usb-0:1.2:1.0-video-index0'
         data = dict(revision='', source=source, court='main', provider='local', limit='1M')

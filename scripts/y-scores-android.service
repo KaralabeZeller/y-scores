@@ -1,0 +1,22 @@
+[Unit]
+Description=Y-Scores optional Android USB camera transport
+After=local-fs.target
+
+[Service]
+User=yscores
+Group=yscores
+SupplementaryGroups=plugdev
+StateDirectory=y-scores-android
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/y-scores-android
+ExecStart=/usr/bin/adb -P 5041 server nodaemon
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

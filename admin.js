@@ -212,7 +212,7 @@ Object.assign(uiCopy.en,{
   vPreview:'Preview video (10 seconds)',vStopPreview:'Stop preview',vConnecting:'Connecting to the saved camera…',vLive:'Saved camera · 10 seconds',
   vBusyPreview:'Another preview is running. Try again shortly.',vNoPreview:'Preview unavailable or interrupted. Check the saved camera and connection, then try again.',
   vCourt:'Court ID',vInput:'Connection',vSource:'Camera or listener URL',
-  vWebcam:'USB camera or phone (UVC)',vUsbNone:'Connect a webcam or select Webcam in the phone’s USB options. Use a data cable.',vUsbMissing:'Disconnected',vUsbUpdate:'Start or update the video worker for USB support.',vUsbPick:'Select a camera',vUrlRequired:'Enter the camera URL.',
+  vAndroid:'Android phone via USB',vAndroidHelp:'Connect one Android phone by data cable, enable USB debugging, authorize this Pi and close the Camera app. Video only.',vWebcam:'USB camera',vUsbNone:'Connect a UVC webcam. A phone must offer USB Webcam mode for this input.',vUsbMissing:'Disconnected',vUsbUpdate:'Start or update the video worker for USB support.',vUsbPick:'Select a camera',vUrlRequired:'Enter the camera URL.',
   vDelivery:'Footage delivery',vDeliveryHelp:'Send original video and match metadata for remote production. Local mode keeps queued files locally. A transfer in progress finishes at its original destination.',
   vBoardName:'Scoreboard name',vInvite:'One-time invitation',vPair:'Pair with PC',vLocal:'Local address · tried first',vExternal:'Public IP or hostname',vPort:'TCP port',
   vPairHelp:'On the PC, open Connect scoreboards and create an invitation. Paste the code here on a trusted network. After pairing, test the upload and save. No camera footage is sent during the test.',
@@ -243,7 +243,7 @@ Object.assign(uiCopy.es,{
   vPreview:'Vista previa (10 segundos)',vStopPreview:'Detener vista previa',vConnecting:'Conectando con la cámara guardada…',vLive:'Cámara guardada · 10 segundos',
   vBusyPreview:'Hay otra vista previa en curso. Inténtalo en unos segundos.',vNoPreview:'Vista previa interrumpida o no disponible. Comprueba la cámara guardada y la conexión e inténtalo de nuevo.',
   vCourt:'ID de cancha',vInput:'Conexión',vSource:'URL de cámara o recepción',
-  vWebcam:'Cámara o teléfono USB (UVC)',vUsbNone:'Conecta una cámara o selecciona Cámara web en las opciones USB del teléfono. Usa un cable de datos.',vUsbMissing:'Desconectada',vUsbUpdate:'Inicia o actualiza el servicio de video para usar USB.',vUsbPick:'Selecciona una cámara',vUrlRequired:'Introduce la URL de la cámara.',
+  vAndroid:'Teléfono Android por USB',vAndroidHelp:'Conecta un teléfono Android con un cable de datos, activa la depuración USB, autoriza la Pi y cierra la aplicación de cámara. Solo video.',vWebcam:'Cámara USB',vUsbNone:'Conecta una cámara UVC. Para esta entrada, el teléfono debe tener modo de cámara web USB.',vUsbMissing:'Desconectada',vUsbUpdate:'Inicia o actualiza el servicio de video para usar USB.',vUsbPick:'Selecciona una cámara',vUrlRequired:'Introduce la URL de la cámara.',
   vDelivery:'Envío de vídeo',vDeliveryHelp:'Envía el vídeo original y los datos del partido para producción remota. El modo local conserva la cola localmente. La transferencia en curso termina en su destino original.',
   vBoardName:'Nombre del marcador',vInvite:'Invitación de un solo uso',vPair:'Vincular al PC',vLocal:'Dirección local · primera opción',vExternal:'IP pública o dominio',vPort:'Puerto TCP',
   vPairHelp:'En el PC abre Connect scoreboards y crea una invitación. Pega el código aquí en una red de confianza. Tras vincular, prueba la subida y guarda. La prueba no envía grabaciones.',
@@ -293,18 +293,23 @@ Object.assign(uiCopy.es,{
   vCameraHelp:'Usa una red privada de confianza. La URL puede contener una contraseña o clave de transmisión. Cambiar la cámara o la cancha inicia otra sesión.'
 });
 let editingSource=false,editingPassword=false,editingKey=false,revealTimer,sourceRequest=0;
+function selectedEndpoint(){
+  const kind=$('vInput').value;
+  return videoConfig?.inputEndpoints?.[kind]||
+    (kind===(videoConfig?.listen?'push':'pull')?videoConfig?.sourceEndpoint:'')||'';
+}
 function hideSource(){
   ++sourceRequest;
   clearTimeout(revealTimer);
   revealTimer=null;
-  $('sourcePreview').textContent=videoConfig?.sourceEndpoint||'';
+  $('sourcePreview').textContent=selectedEndpoint();
   $('showSource').textContent=setupCopy[language].showSource;
 }
 $('showSource').onclick=async()=>{
   if(revealTimer){hideSource();return}
   const request=++sourceRequest;
   try{
-    const data=await api('/api/video/source',{revision:videoConfig.revision});
+    const data=await api('/api/video/source',{revision:videoConfig.revision,input:$('vInput').value});
     if(request!==sourceRequest)return;
     $('sourcePreview').textContent=data.source;
     $('showSource').textContent=setupCopy[language].hideSource;
@@ -326,7 +331,6 @@ $('replaceSource').onclick=()=>{
   if(editingSource){
     editingSource=false;
     $('vSource').value='';
-    $('vInput').value=videoConfig.listen?'push':'pull';
     $('vAll').checked=listener?.ip==='0.0.0.0'&&listener?.standard;
     chosenIp='';
   }else{
@@ -373,11 +377,14 @@ function renderListener(){
   const custom=info.ip&&!info.standard;
   $('vAll').disabled=!!custom;
   const automatic=all&&!custom&&$('vInput').value==='push';
-  const usb=$('vInput').value==='usb';
-  $('savedSource').hidden=usb||!!videoConfig?.usbDevice||!videoConfig?.hasSource;
+  const usb=['usb','android'].includes($('vInput').value);
+  $('vAndroidHint').hidden=$('vInput').value!=='android';
+  const known=!!selectedEndpoint();
+  $('savedSource').hidden=usb||!known;
+  if(!revealTimer)$('sourcePreview').textContent=selectedEndpoint();
   $('replaceSource').textContent=editingSource?c.keepSource:c.replaceSource;
   $('showSource').textContent=revealTimer?c.hideSource:c.showSource;
-  $('vSource').disabled=usb||automatic||!!(videoConfig?.hasSource&&!videoConfig.usbDevice&&!editingSource);
+  $('vSource').disabled=usb||automatic||(known&&!editingSource);
   $('vSource').required=!$('vSource').disabled;
   $('vSource').closest('label').hidden=$('vSource').disabled;
   const server=ip&&!custom?'rtmp://'+ip+':'+(info.port||1935)+'/live':'';
@@ -555,7 +562,7 @@ function renderUsb(c){
   $('vUsbField').hidden=!usb;
   if(!usb)return;
 
-  const devices=usbCameras||[], selected=select.value||videoConfig?.usbDevice||'';
+  const devices=usbCameras||[], selected=select.value||videoConfig?.usbDevice||videoConfig?.lastUsbDevice||'';
   const missing=selected&&!devices.some(d=>d.source===selected);
   const options=devices.map(d=>[d.source,d.label]);
   if(missing)options.unshift([selected,c.vUsbMissing+' · '+selected]);
@@ -607,7 +614,7 @@ function loadVideoConfig(config,pending){
   loadPeer(config.receiver?.device?config.receiver:pending);
   $('vCourt').value=config.court;
   $('vAll').checked=listener?.ip==='0.0.0.0'&&listener?.standard;
-  $('vInput').value=config.usbDevice?'usb':config.listen?'push':'pull';
+  $('vInput').value=config.androidPhone?'android':config.usbDevice?'usb':config.listen?'push':'pull';
   $('vUsbDevice').replaceChildren();
   delete $('vUsbDevice').dataset.options;
   $('vProvider').value=config.provider;
@@ -624,8 +631,9 @@ $('vProvider').onchange=()=>{
 $('vHost').oninput=$('vUser').oninput=videoFields;
 $('vInput').onchange=()=>{
   hideSource();
-  if($('vInput').value==='usb'){editingSource=false;$('vSource').value=''}
-  else if(videoConfig&&videoConfig.listen!==($('vInput').value==='push'))editSource('');
+  editingSource=false;
+  $('vSource').value='';
+  $('vAll').checked=$('vInput').value==='push'&&listener?.ip==='0.0.0.0'&&listener?.standard;
   videoFields();
 };
 $('videoMode').onchange=()=>{videoDirty=true;renderGuide()};
@@ -639,12 +647,16 @@ $('vConfig').onsubmit=async event=>{
     listen:$('vInput').value==='push',provider:$('vProvider').value,destination:$('vPath').value.trim(),limit:$('vLimit').value.trim()};
   if(settings.listen&&$('vAll').checked&&!$('vAll').disabled)
     settings.source='rtmp://0.0.0.0:'+(listener?.port||1935)+'/live/court2';
-  if($('vInput').value==='usb'){
+  if($('vInput').value==='android'){
+    settings.source='android:usb';
+  }else if($('vInput').value==='usb'){
     settings.source=$('vUsbDevice').value;
     if(!usbCameras||!settings.source){
       $('vFeedback').textContent=usbCameras?c.vUsbPick:c.vUsbUpdate;return;
     }
-  }else if(config.usbDevice&&!settings.source){
+  }else if(!settings.source&&config.inputEndpoints?.[$('vInput').value]){
+    settings.restoreInput=$('vInput').value;
+  }else if((config.usbDevice||config.androidPhone)&&!settings.source){
     $('vFeedback').textContent=c.vUrlRequired;return;
   }
   if(settings.provider==='smb')Object.assign(settings,{smbHost:$('vHost').value.trim(),smbUser:$('vUser').value.trim(),smbPassword:$('vPassword').disabled?'':$('vPassword').value});

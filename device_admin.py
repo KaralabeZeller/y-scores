@@ -692,9 +692,11 @@ class Handler(BaseHTTPRequestHandler):
                 config=video_recorder.settings(self.server.device.path.parent)
                 if value.get('revision')!=config['revision']:
                     raise ValueError('Settings changed. Reload before viewing.')
-                if not config['source']:
+                kind=value.get('input')
+                source=config['source'] if kind is None else video_recorder.saved_inputs(config).get(kind,'') if kind in ('pull','push') else ''
+                if not source:
                     raise ValueError('Camera URL is managed by the recorder service')
-                return self.send(200,{'source':config['source']})
+                return self.send(200,{'source':source})
             if self.path == '/api/video/cleanup':
                 with self.server.device.apply_lock:
                     return self.send(200, video_recorder.request_cleanup(value))

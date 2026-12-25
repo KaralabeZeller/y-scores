@@ -572,7 +572,18 @@ Video is off by default. Allow about 3.6 GB/hour at 8 Mbit/s.
    local admin and open **Video**. Use an isolated, trusted network for
    setup. The local admin uses HTTP, including for credential submission.
 3. Under **Camera input**, enter the court ID and select one camera.
-   For **USB camera or phone (UVC)**, connect a webcam or a compatible phone
+   For **Android phone via USB**, use one authorized phone with a compatible
+   rear camera (camera 0, 1080p30 H.264, video only). Enable USB debugging,
+   approve this trusted Pi and close other camera apps. Choose the Android
+   input, save and test Preview. USB debugging grants the Pi broader device
+   access. Revoke authorization on the phone when retiring the setup.
+   The optional transport requires the updated admin and video worker.
+   Install from the checkout with `sudo bash scripts/install-android.sh`.
+   To roll back, first select another source, then run
+   `sudo systemctl disable --now y-scores-android.service`. Keep the Python
+   adapter installed with the matching recorder even when transport is off.
+
+   For **USB camera**, connect a webcam or a compatible phone
    with a data cable. On the phone select Webcam in USB options. Charging,
    file transfer and USB tethering do not expose a UVC camera. Select the device
    in the refreshed list and save. No URL is needed. Keep the same USB
