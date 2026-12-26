@@ -5,9 +5,13 @@ document.querySelector('[data-page="reolink"]').innerHTML=`        <div class="s
 .reolinkSettings :is(p:empty,#motionLog:empty){display:none}
 .reolinkSettings button{border-radius:9px;min-height:42px}
 #cameraSignal:not(:empty){display:inline-block;padding:5px 12px;background:var(--selected);color:var(--accent);border-radius:22px;font-weight:600;font-size:13px}
-#motionStage{overflow:hidden;border-radius:12px;box-shadow:0 0 0 1px var(--border)}
+#motionStage{aspect-ratio:8/3;overflow:hidden;border-radius:12px;box-shadow:0 0 0 1px var(--border)}
 .motionToolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;position:relative;min-height:48px}
-.motionToolbar #cameraSignal{margin-left:auto}
+.motionToolbar #cameraSignal{margin:0 0 0 auto;min-width:8em;text-align:center}
+#previewState{position:absolute;inset:0;display:grid;place-items:center;z-index:3;background:#10182066;color:white;font-weight:600;text-align:center}
+#previewState.loading:before{content:'';position:absolute;width:32px;height:32px;border:4px solid #fff6;border-top-color:white;border-radius:50%;animation:cameraSpin .9s linear infinite}
+@keyframes cameraSpin{to{transform:rotate(360deg)}}
+#previewStill{position:absolute;inset:0;width:100%;height:100%}
 .motionToolbar #motionBanner{position:absolute;left:50%;transform:translateX(-50%);z-index:2;width:max-content;max-width:94%;min-height:36px;padding:8px 14px;border:0;border-radius:20px;background:#ffda79;color:#241b06;box-shadow:0 2px 10px #0004;font-size:14px;font-weight:600;white-space:normal}
 @media(max-width:1100px){.motionToolbar #motionBanner{position:static;order:5;transform:none;margin:auto}.motionToolbar:has(#motionBanner:not([hidden])):after{content:"";order:4;flex-basis:100%}}
 #motionStage .stitchGuide{position:absolute;pointer-events:none;background:#39ffdf;box-shadow:0 0 0 1px #000a}
@@ -59,7 +63,9 @@ document.querySelector('[data-page="reolink"]').innerHTML=`        <div class="s
           <button type="button" hidden id="motionBanner" aria-live="polite"></button>
           </div>
           <div id="motionStage" style="position:relative;background:#111;margin:auto;width:100%;max-width:101.33vh">
-            <img id="cameraFrame" alt="Reolink" hidden style="width:100%;height:auto;vertical-align:top">
+            <img id="cameraFrame" alt="Reolink" hidden style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain">
+            <canvas id="previewStill" hidden></canvas>
+            <div id="previewState" role="status"></div>
             <canvas id="motionLive" width="960" height="360" hidden style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></canvas>
             <canvas id="motionSample" hidden style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair"></canvas>
             <span class="stitchGuide horizontal" hidden></span>
@@ -75,7 +81,9 @@ document.querySelector('[data-page="reolink"]').innerHTML=`        <div class="s
             <button type="button" class="secondary" id="motionClear"></button>
             <span id="motionArea"></span>
             <button type="button" class="secondary" id="motionShow"></button>
-            <p id="motionWarning" class="warning" role="status"></p></div>
+            <p id="motionWarning" class="warning" role="status"></p>
+            <dl id="motionClocks" aria-live="polite" style="grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr));gap:12px;margin:0;padding-top:12px;border-top:1px solid var(--border);font-variant-numeric:tabular-nums"></dl>
+            </div>
             <h3 id="motionTitle"></h3>
             <button type="button" class="secondary" id="motionRefresh"></button>
             <button type="button" class="danger" id="motionClearAll"></button>
@@ -396,6 +404,29 @@ async function startCamera(edit=false){
   cameraRun=new AbortController();
   const {signal}=cameraRun, frame=$('cameraFrame'), status=$('cameraStatus');
   const es=language==='es', t=(en,sp)=>es?sp:en;
+  const still=$('previewStill'),state=$('previewState');
+  let timeout;
+  const offline=()=>{
+    if(signal.aborted)return;
+    state.hidden=false;still.hidden=true;state.className='';state.removeAttribute('aria-label');
+    state.textContent=t('Check camera connection','Revisa la conexión de la cámara');
+  };
+  function pending(video){
+    if(signal.aborted||timeout)return;
+    if(video?.videoWidth&&video.readyState>=2){
+      still.width=video.videoWidth;still.height=video.videoHeight;
+      try{still.getContext('2d').drawImage(video,0,0);still.hidden=false}catch{still.hidden=true}
+    }else if(video&&still.width>0)still.hidden=false;
+    state.hidden=false;state.textContent='';state.className='loading';
+    state.setAttribute('aria-label',t('Connecting','Conectando'));
+    timeout=setTimeout(()=>{state.removeAttribute('aria-label');offline()},12000);
+  }
+  function visibleFrame(){
+    clearTimeout(timeout);timeout=null;
+    state.hidden=still.hidden=true;state.removeAttribute('aria-label');
+  }
+  signal.addEventListener('abort',()=>{visibleFrame();still.width=0},{once:true});
+  still.width=0;pending();
   const guides=$('motionStage').querySelectorAll('.stitchGuide');
   const hideGuides=()=>guides.forEach(line=>line.hidden=true);
   signal.addEventListener('abort',hideGuides,{once:true});
@@ -522,7 +553,27 @@ async function startCamera(edit=false){
       await opened;
       const buffer=media.addSourceBuffer('video/mp4; codecs="avc1.640033"');
       video.onerror=stop;
-      video.onplaying=()=>{shown=true;$('motionStage').style.maxWidth=(38*video.videoWidth/video.videoHeight)+'vh';$('motionSample').redraw?.();$('cameraSignal').textContent=t('Live','En vivo')};
+      const remember=setInterval(()=>{
+        if(!shown||!state.hidden||video.readyState<2||!video.videoWidth)return;
+        if(still.width!==video.videoWidth||still.height!==video.videoHeight){
+          still.width=video.videoWidth;still.height=video.videoHeight;
+        }
+        still.getContext('2d').drawImage(video,0,0);
+      },250);
+      run.signal.addEventListener('abort',()=>clearInterval(remember),{once:true});
+      video.onwaiting=()=>{if(shown&&!run.signal.aborted)pending(video)};
+      video.onplaying=()=>{
+        if(run.signal.aborted)return;
+        visibleFrame();
+        shown=true;
+        if(video.videoWidth&&video.videoHeight){
+          const stage=$('motionStage');
+          stage.style.aspectRatio=video.videoWidth+' / '+video.videoHeight;
+          stage.style.maxWidth=(38*video.videoWidth/video.videoHeight)+'vh';
+        }
+        $('motionSample').redraw?.();
+        $('cameraSignal').textContent=t('Live','En vivo');
+      };
       const r=await fetch('/api/reolink/live',{method:'POST',body:'{}',signal:run.signal,cache:'no-store',
         headers:{'Content-Type':'application/json','X-Scoreboard-Request':'1','X-Scoreboard-CSRF':csrfToken}});
       if(r.status===401)return lock();
@@ -543,10 +594,11 @@ async function startCamera(edit=false){
         }
       }
     }catch{
-      if(!signal.aborted&&!document.hidden)$('cameraSignal').textContent=t('Live view interrupted','Vista en vivo interrumpida');
+      if(!signal.aborted&&!document.hidden)$('cameraSignal').textContent=t('Retrying','Reintentando');
     }finally{
       stop();signal.removeEventListener('abort',stop);
       document.removeEventListener('visibilitychange',stop);
+      if(shown)pending(video);
       video.remove();$('motionSample').hidden=true;video.removeAttribute('src');video.load();
       if(url)URL.revokeObjectURL(url);
       if(!signal.aborted){
@@ -566,12 +618,12 @@ async function startCamera(edit=false){
         if(r.status===401)return lock();
         if(!r.ok)throw Error();
         const reader=new FileReader();
-        reader.onload=()=>{if(!signal.aborted){frame.src=reader.result;frame.hidden=false;$('cameraSignal').textContent=t('Snapshots · retrying live video','Fotos · reintentando video en vivo')}};
+        reader.onload=()=>{if(!signal.aborted){visibleFrame();frame.src=reader.result;frame.hidden=false;$('cameraSignal').textContent=t('Snapshots','Fotos')}};
         reader.readAsDataURL(await r.blob());
       }catch{
         if(signal.aborted)return;
         frame.hidden=true;
-        $('cameraSignal').textContent=t('Preview unavailable. Retrying…','Sin imagen. Reintentando…');
+        $('cameraSignal').textContent=t('Retrying','Reintentando');
       }
     }
     if(!signal.aborted)setTimeout(()=>{if(!signal.aborted){frame.hidden=true;if(document.hidden)document.addEventListener('visibilitychange',live,{once:true,signal});else live()}},2500);
@@ -914,17 +966,38 @@ async function startCamera(edit=false){
     return form;
   }
   status.textContent='…';
-  api('/api/reolink',{action:'read'}).then(data=>{
-    if(signal.aborted)return;
-    if(document.hidden)document.addEventListener("visibilitychange",live,{once:true,signal});else live();
-    const groups=Object.entries(data).filter(([,fields])=>Object.keys(fields).length);
+  {
+    const blanks={
+      Display:[names.bright,names.contrast,names.saturation,names.hue,names.sharpen],
+      Light:[names.dayNight,names.mode,names.IrLights,names.bright],
+      Stitch:[names.distance,names.stitchXMove,names.stitchYMove,t('Horizontal guide','Guía horizontal'),t('Vertical guide','Guía vertical'),t('Presets','Preajustes'),t('Lens height','Altura de lente'),t('Downward tilt','Inclinación')],
+      Storage:[t('SD card','Tarjeta SD'),t('Record to camera SD card 24/7','Grabar en SD 24/7'),t('Format SD card','Formatear tarjeta SD')]
+    };
     const bar=document.createElement('div'), panels=[];
     bar.className='actions';
     const menus={Display:[t('Display','Pantalla'),'Image'],Light:[t('Light','Luz'),'WhiteLed','IrLights','Isp'],
       Stitch:[names.Stitch,'Stitch'],Motion:[t('Motion','Movimiento')],Storage:[t('Storage','Almacenamiento'),'Storage']};
     const root=$('cameraControls');
     root.replaceChildren(bar);
+    let clockRequest=0;
+    async function clocks(){
+      const request=++clockRequest;
+      const area=$('motionClocks');
+      const fields=[t('Pi timestamp','Fecha y hora de la Pi'),t('Reolink timestamp','Fecha y hora de Reolink'),t('Difference','Diferencia')].map(label=>{
+        const wrap=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');
+        dt.textContent=label;dt.style.cssText='font-size:13px;color:var(--muted);font-weight:600';
+        dd.style.cssText='margin:5px 0 0;font-size:15px;font-weight:600';dd.textContent='…';
+        wrap.append(dt,dd);return wrap;
+      });
+      area.replaceChildren(...fields);
+      const data=await api('/api/reolink',{action:'clock'}).catch(()=>({}));
+      if(signal.aborted||request!==clockRequest)return;
+      const d=data.difference;
+      const values=[data.pi,data.camera,Number.isFinite(d)?(d>0?'+':'')+d+' s':null];
+      fields.forEach((wrap,i)=>wrap.lastChild.textContent=values[i]||'—');
+    }
     function select(key){
+      if(key==='Motion'&&($('cameraMotion').hidden||!$('motionClocks').childElementCount))clocks();
       activeGroup=key;
       paintGuides();
       for(const [id,button,panel] of panels){
@@ -934,11 +1007,36 @@ async function startCamera(edit=false){
       }
     }
     for(const [id,[caption,...keys]] of Object.entries(menus)){
-      const available=keys.filter(k=>data[k]&&Object.keys(data[k]).length);
-      if(!available.length&&id!=='Storage'&&id!=='Motion')continue;
       const panel=id==='Motion'?$('cameraMotion'):document.createElement('div'),button=document.createElement('button');
       button.type='button';button.textContent=caption;button.onclick=()=>select(id);
       bar.append(button);if(id!=='Motion')root.append(panel);else root.after(panel);panels.push([id,button,panel]);
+      if(id==='Motion')continue;
+      const form=document.createElement('form');
+      for(const name of blanks[id]){
+        const label=document.createElement('label'),input=document.createElement('input');
+        label.textContent=name;input.disabled=true;label.append(input);form.append(label);
+      }
+      panel.append(form);
+    }
+    const localControls=[$('motionToggle').closest('label'),$('motionSound').closest('label'),...$('motionDraw').parentElement.querySelectorAll('button')];
+    function lockSettings(locked){
+      for(const element of localControls){element.inert=locked;element.style.opacity=locked?'.5':''}
+    }
+    lockSettings(true);
+    watchMotion(frame,signal,t,select);
+    $('motionClocks').replaceChildren();
+    select(activeGroup);
+    api('/api/reolink',{action:'read'}).then(data=>{
+      if(signal.aborted)return;
+      const groups=Object.entries(data).filter(([,fields])=>Object.keys(fields).length);
+      if(!groups.length)throw Error();
+      lockSettings(false);
+      if(document.hidden)document.addEventListener("visibilitychange",live,{once:true,signal});else live();
+      for(const [id,,panel] of panels){
+      if(id==='Motion')continue;
+      const available=menus[id].slice(1).filter(k=>data[k]&&Object.keys(data[k]).length);
+      if(!available.length&&id!=='Storage')continue;
+      panel.replaceChildren();
       if(id==='Stitch')addGuides(panel);
       if(id==='Storage'&&available.length)addRecording(panel);
       for(const key of available)panel.append(section(key,data[key]));
@@ -946,10 +1044,10 @@ async function startCamera(edit=false){
       if(id==='Storage'&&!available.length)panel.textContent=t('No accessible SD card.','No hay tarjeta SD accesible.');
     }
     syncLighting();
-    watchMotion(frame,signal,t,select);
-    select(panels.some(([id])=>id===activeGroup)?activeGroup:panels[0][0]);
+    select(activeGroup);
     status.textContent=groups.length?'':t('No supported settings.','Sin ajustes compatibles.');
-  }).catch(()=>{if(!signal.aborted)status.textContent=t('Check camera access and reload.','Verifica el acceso y recarga.')});
+  }).catch(()=>{if(!signal.aborted){visibleFrame();offline();status.textContent=t('Check camera access and reload.','Verifica el acceso y recarga.')}});
+  }
 }
 $('cameraReload').onclick=startCamera;
 window.addEventListener('pagehide',stopCamera);

@@ -362,6 +362,23 @@ def stitching_presets(payload, camera):
                             db.execute('SELECT name,settings FROM presets ORDER BY name COLLATE NOCASE')]}
 
 
+def clock_snapshot(camera):
+    """Compare local wall clocks, including any camera time-zone mismatch."""
+    from datetime import datetime
+    stamp = '%Y-%m-%d %H:%M:%S'
+    try:
+        camera.login()
+        before = time.time()
+        fields = camera.call('GetTime', {})['value']['Time']
+        now = (before + time.time()) / 2
+        other = datetime(*(int(fields[k]) for k in ('year','mon','day','hour','min','sec')))
+    except (OSError, http.client.HTTPException, Unsupported, KeyError, TypeError, ValueError, OverflowError):
+        return dict(pi=datetime.now().strftime(stamp), camera=None, difference=None)
+    local = datetime.fromtimestamp(now).replace(microsecond=0)
+    return dict(pi=local.strftime(stamp), camera=other.strftime(stamp),
+                difference=int((other-local).total_seconds()))
+
+
 def execute(payload):
     global _camera
     if isinstance(payload, dict) and payload.get('action') == 'events':
@@ -397,6 +414,8 @@ def execute(payload):
                 return _camera.recording(payload.get('enabled'))
             if action == 'snap':
                 return _camera.call('Snap')
+            if action == 'clock':
+                return clock_snapshot(_camera)
             if action == 'read':
                 result = {}
                 for name in [*FIELDS, 'Storage']:

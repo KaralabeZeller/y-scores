@@ -11,6 +11,14 @@ from motion import Monitor, Detector, changes, limits
 
 
 class MotionTest(unittest.TestCase):
+    def test_low_contrast_motion(self):
+        previous = np.zeros((120, 320), dtype=np.uint8)
+        for delta in (15, 16):
+            current = previous.copy()
+            current[32:56, 48:72] = delta
+            boxes, _ = changes(previous, current, limits(self.boxes))
+            self.assertEqual(bool(boxes), delta == 16)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

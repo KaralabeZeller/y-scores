@@ -37,7 +37,7 @@ def limits(boxes):
 
 
 def changes(previous, current, areas):
-    mask = np.abs(current.astype(np.int16) - previous) >= 22
+    mask = np.abs(current.astype(np.int16) - previous) >= 16
     if mask.mean() > .30:
         return [], set()
     cells = mask.reshape(15, 8, 40, 8).sum(axis=(1, 3))
