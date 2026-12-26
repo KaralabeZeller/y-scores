@@ -6,7 +6,10 @@ document.querySelector('[data-page="reolink"]').innerHTML=`        <div class="s
 .reolinkSettings button{border-radius:9px;min-height:42px}
 #cameraSignal:not(:empty){display:inline-block;padding:5px 12px;background:var(--selected);color:var(--accent);border-radius:22px;font-weight:600;font-size:13px}
 #motionStage{overflow:hidden;border-radius:12px;box-shadow:0 0 0 1px var(--border)}
-#motionStage #motionBanner{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2;width:max-content;max-width:94%;min-height:36px;padding:8px 14px;border:0;border-radius:20px;background:#ffda79;color:#241b06;box-shadow:0 2px 10px #0004;font-size:14px;font-weight:600;white-space:normal}
+.motionToolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;position:relative;min-height:48px}
+.motionToolbar #cameraSignal{margin-left:auto}
+.motionToolbar #motionBanner{position:absolute;left:50%;transform:translateX(-50%);z-index:2;width:max-content;max-width:94%;min-height:36px;padding:8px 14px;border:0;border-radius:20px;background:#ffda79;color:#241b06;box-shadow:0 2px 10px #0004;font-size:14px;font-weight:600;white-space:normal}
+@media(max-width:1100px){.motionToolbar #motionBanner{position:static;order:5;transform:none;margin:auto}.motionToolbar:has(#motionBanner:not([hidden])):after{content:"";order:4;flex-basis:100%}}
 #motionStage .stitchGuide{position:absolute;pointer-events:none;background:#39ffdf;box-shadow:0 0 0 1px #000a}
 #motionStage .horizontal{top:50%;left:0;width:100%;height:1px}
 #motionStage .vertical{left:50%;top:0;height:100%;width:1px}
@@ -21,7 +24,7 @@ document.querySelector('[data-page="reolink"]').innerHTML=`        <div class="s
 #cameraControls form>div,.reolinkSettings label{font-size:14px;font-weight:550;margin:0}
 #cameraControls form>div>div,.reolinkSettings label :is(select,input:not([type=checkbox])){margin-top:7px}
 #cameraMotion>label{display:flex;align-items:center;gap:10px;font-size:16px;cursor:pointer}
-#motionToggle{height:21px;min-width:21px;margin:0;accent-color:var(--focus)}
+#motionToggle,#motionSound{height:21px;min-width:21px;margin:0;accent-color:var(--focus)}
 #motionStatus,#motionNotice,#motionArea{display:block;font-size:13px;color:var(--muted);margin:8px 0;font-variant-numeric:tabular-nums}
 #cameraMotion>div:first-of-type{gap:10px;background:var(--subtle);grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr))}
 #motionArea{order:1;margin:4px 0 0;font-weight:650}
@@ -48,19 +51,24 @@ document.querySelector('[data-page="reolink"]').innerHTML=`        <div class="s
             <button type="submit" id="cameraSave"></button>
             <button type="button" class="secondary" id="cameraCancel"></button>
           </form>
+          <div class="motionToolbar">
           <button type="button" id="cameraEdit" class="secondary" hidden></button>
           <button type="button" hidden id="cameraReload"  class="secondary" data-i18n="cameraReload">Reload settings</button>
           <p id="cameraStatus" role="status"></p>
           <p id="cameraSignal" role="status"></p>
-          <div id="motionStage" style="position:sticky;top:0;z-index:1;background:#111;margin:auto;width:100%;max-width:101.33vh">
+          <button type="button" hidden id="motionBanner" aria-live="polite"></button>
+          </div>
+          <div id="motionStage" style="position:relative;background:#111;margin:auto;width:100%;max-width:101.33vh">
             <img id="cameraFrame" alt="Reolink" hidden style="width:100%;height:auto;vertical-align:top">
+            <canvas id="motionLive" width="960" height="360" hidden style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></canvas>
             <canvas id="motionSample" hidden style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair"></canvas>
             <span class="stitchGuide horizontal" hidden></span>
             <span class="stitchGuide vertical" hidden></span>
-            <button type="button" hidden id="motionBanner"></button>
+
           </div>
           <div id="cameraMotion" hidden style="margin:12px 0">
 <label><input id="motionToggle" type="checkbox" style="width:auto"> <span id="motionLabel"></span></label>
+<label><input id="motionSound" type="checkbox" autocomplete="off" style="width:auto"> <span id="motionSoundLabel"></span></label>
             <span id="motionStatus" role="status"></span>
             <div><button type="button" class="secondary" id="motionDraw"></button>
             <button type="button" class="secondary" id="motionMax"></button>
@@ -79,67 +87,41 @@ document.querySelector('[data-page="reolink"]').innerHTML=`        <div class="s
 `;
 $('cameraReload').textContent=setupCopy[language].cameraReload;
 let cameraRun=null,activeGroup='Display';
-// Compare tiny luminance frames locally. Never request another stream.
-function motionCells(previous,current){
-  const cells=new Uint8Array(40*15);
-  let changed=0;
-  for(let y=0;y<120;y++)for(let x=0;x<320;x++){
-    const i=y*320+x;
-    if(Math.abs(current[i]-previous[i])<22)continue;
-    changed++;
-    cells[(y>>3)*40+(x>>3)]++;
-  }
-  // Ignore broad lighting changes and sparse isolated pixels.
-  if(changed>current.length*0.30)return [];
-  const hits=[];
-  for(let y=0;y<14;y++)for(let x=0;x<39;x++){
-    const i=y*40+x;
-    const block=[cells[i],cells[i+1],cells[i+40],cells[i+41]];
-    if(block.filter(n=>n>=7).length>=2&&block.reduce((a,b)=>a+b,0)>=42)hits.push([x,y]);
-  }
-  return hits;
-}
-function filterMotionArea(hits,previous,current,minArea,maxArea=1,boxes=[]){
-  const pending=new Set(hits.map(([x,y])=>y*40+x)),accepted=[];
-  for(const seed of pending){
-    pending.delete(seed);
-    const group=[seed];
-    let left=320,right=-1,top=120,bottom=-1;
-    for(const cell of group){
-      const x=cell%40,y=Math.floor(cell/40);
-      for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){
-        const neighbor=cell+dx+dy*40;
-        if(pending.delete(neighbor))group.push(neighbor);
-      }
-      for(let j=y*8;j<y*8+16;j++)for(let i=x*8;i<x*8+16;i++){
-        const k=j*320+i;
-        if(Math.abs(current[k]-previous[k])<22)continue;
-        left=Math.min(left,i);right=Math.max(right,i);
-        top=Math.min(top,j);bottom=Math.max(bottom,j);
-      }
-    }
-    const area=(right-left+1)*(bottom-top+1)/current.length;
-    if(area<minArea||area>maxArea)continue;
-    boxes.push([left,top,right-left+1,bottom-top+1]);
-      for(const cell of group)accepted.push([cell%40,Math.floor(cell/40)]);
-  }
-  return accepted;
-}
-function nearbyMotion(last,hits){
-  return hits.some(([x,y])=>last.some(([a,b])=>Math.abs(x-a)<=4&&Math.abs(y-b)<=3));
-}
 function watchMotion(frame,signal,t,select){
   const panel=$('cameraMotion'),toggle=$('motionToggle'),status=$('motionStatus');
   const alert=$('motionBanner'),history=$('motionLog');
   $('motionLabel').textContent=t('Enable motion detection and alerts','Activar detección de movimiento y avisos');
   $('motionTitle').textContent=t('Event gallery','Galería de eventos');
-  const canvas=document.createElement('canvas');
-  canvas.width=320;canvas.height=120;
-  const ctx=canvas.getContext('2d',{willReadFrequently:true});
-  let timer,previous,source,lastTime=-1,last=[],event,first,until=0;
+  let enabled=false,clearing=false,saving=false,version=-1;
   const gallery=$('motionGallery'),notice=$('motionNotice'),wipe=$('motionClearAll');
+  const sound=$('motionSound');
+  $('motionSoundLabel').textContent=t('Sound on motion (this tab)','Sonido al detectar movimiento (esta pestaña)');
+  let audio;
+  sound.checked=false;
+  sound.onchange=async()=>{
+    if(!sound.checked)return;
+    try{
+      audio??=new AudioContext();
+      await audio.resume();
+    }catch{sound.checked=false;notice.textContent=t('Audio unavailable','Audio no disponible')}
+  };
+  function chime(){
+    if(!sound.checked||audio?.state!=='running')return;
+    const tone=audio.createOscillator(),gain=audio.createGain(),now=audio.currentTime;
+    tone.frequency.value=740;
+    gain.gain.setValueAtTime(0,now);
+    gain.gain.linearRampToValueAtTime(.09,now+.015);
+    gain.gain.exponentialRampToValueAtTime(.0001,now+.4);
+    tone.connect(gain).connect(audio.destination);
+    tone.start(now);tone.stop(now+.41);
+  }
+  const photos=[];
+  function emptyGallery(){
+    gallery.replaceChildren();
+    for(const url of photos.splice(0))URL.revokeObjectURL(url);
+  }
   const request=body=>api('/api/reolink/events',body);
-  let writes=Promise.resolve(),selected=null,recent=null,revision=0;
+  let selected=null,revision=0;
   const clock=ms=>new Date(ms).toLocaleString();
   function failed(){
     if(!signal.aborted)notice.textContent=t('Gallery unavailable or full. Check connection and storage.','Galería no disponible o llena. Revisa la conexión y el espacio.');
@@ -148,20 +130,26 @@ function watchMotion(frame,signal,t,select){
     selected=id;
     for(const b of history.querySelectorAll('button')){
       const match=b.dataset.eventId===String(id);b.setAttribute('aria-pressed',String(match));
+      b.setAttribute('aria-expanded',String(match));
       if(match)b.parentElement.append(gallery);
     }
-    gallery.replaceChildren();
+    emptyGallery();
+    if(id===null){history.after(gallery);return}
     try{
-      await writes;
       const {frames}=await request({op:'view',id});
       if(signal.aborted||selected!==id)return;
-      gallery.replaceChildren();
+      emptyGallery();
       gallery.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px';
       frames.forEach(([time,data],i)=>{
         const title=document.createElement('p'),img=document.createElement('img');
         title.textContent=(i?t('End','Fin'):t('Start','Inicio'))+' · '+clock(time);
         img.alt=title.textContent;img.style.width='100%';img.src='data:image/jpeg;base64,'+data;
-        const card=document.createElement('div');card.append(title,img);gallery.append(card);
+        const link=document.createElement('a');
+        const bytes=Uint8Array.from(atob(data),c=>c.charCodeAt(0));
+        link.href=URL.createObjectURL(new Blob([bytes],{type:'image/jpeg'}));
+        photos.push(link.href);
+        link.target='_blank';link.rel='noopener noreferrer';link.append(img);
+        const card=document.createElement('div');card.append(title,link);gallery.append(card);
       });
     }catch{failed()}
   }
@@ -171,6 +159,7 @@ function watchMotion(frame,signal,t,select){
       const {events}=await request({op:'list'});
       if(signal.aborted||seq!==revision)return;
       history.after(gallery);history.replaceChildren();
+      if(selected!==null&&!events.some(([id])=>id===selected)){selected=null;emptyGallery()}
       notice.textContent=events.length+' / 200 '+t('saved events','eventos guardados');
       for(const [id,start,end] of events){
         const li=document.createElement('li'),button=document.createElement('button');
@@ -179,7 +168,9 @@ function watchMotion(frame,signal,t,select){
         const duration=document.createElement('span');duration.textContent=(end?Math.round((end-start)/1000+1)+' s':t('Start only','Solo inicio'));
         button.append(duration);button.style.width='100%';button.dataset.eventId=id;
         button.setAttribute('aria-pressed',String(selected===id));
+        button.setAttribute('aria-expanded',String(selected===id));
         button.onclick=()=>{
+          if(selected===id){view(null);return}
           view(id);button.scrollIntoView({block:'center'});
         };
         li.append(button);history.append(li);if(selected===id)li.append(gallery);
@@ -190,41 +181,21 @@ function watchMotion(frame,signal,t,select){
   $('motionRefresh').onclick=list;
   wipe.textContent=t('Clear event gallery','Vaciar galería de eventos');
   wipe.onclick=async()=>{
-    if(timer||!confirm(t('Permanently delete all motion snapshots and events on the Pi? Video recordings stay untouched.','¿Eliminar todos los eventos y fotos de la Pi? Los videos se conservan.')))return;
-    toggle.disabled=wipe.disabled=true;
+    if(clearing||!confirm(t('Permanently delete all motion snapshots and events on the Pi? Video recordings stay untouched.','¿Eliminar todos los eventos y fotos de la Pi? Los videos se conservan.')))return;
+    clearing=true;update();
     try{
-      await writes;
       await request({op:'clear',confirm:'CLEAR EVENTS'});
-      selected=null;gallery.replaceChildren();await list();
-    }catch{failed()}finally{wipe.disabled=false;update()}
+      selected=null;alert.hidden=true;emptyGallery();await list();
+    }catch{failed()}finally{clearing=false;update()}
   };
-  function capture(v,boxes,time){
-    const shot=document.createElement('canvas');
-    shot.width=960;shot.height=360;
-    const brush=shot.getContext('2d');
-    brush.drawImage(v,0,0,960,360);
-    brush.strokeStyle='#ffde00';brush.lineWidth=3;
-    for(const [x,y,w,h] of boxes)brush.strokeRect(x*3,y*3,w*3,h*3);
-    return {time,shot};
-  }
-  function notify(id,op,{time,shot}){
-    const jpeg=shot.toDataURL('image/jpeg',0.78).split(',')[1];
-    writes=writes.then(()=>request({op,id,time,jpeg})).then(()=>{
-      if(signal.aborted)return;
-      list();
-      if(selected===id)view(id);
-    }).catch(failed);
-    if(signal.aborted)return;
-    alert.textContent=(op==='start'?t('Motion started','Inicio de movimiento'):t('Motion ended','Fin de movimiento'))+' · '+new Date(time).toLocaleTimeString();
-    alert.hidden=false;until=Date.now()+10000;
+  function notify(id,op,time){
+    if(op==='end'){alert.hidden=true;alert.onclick=null;return}
+    chime();
+    alert.textContent=t('Motion started','Inicio de movimiento')+' · '+new Date(time).toLocaleTimeString();
+    alert.hidden=false;
     alert.onclick=()=>{select('Motion');view(id);alert.hidden=true;gallery.scrollIntoView({block:'center'})};
   }
-  function finish(){
-    if(event&&recent)notify(event,'end',recent);
-    event=null;recent=null;
-  }
   list();
-  const reset=()=>{finish();previous=null;source=null;last=[];event=null;lastTime=-1};
   const draw=$('motionDraw'),maximum=$('motionMax'),clear=$('motionClear');
   const area=$('motionArea'),sample=$('motionSample'),show=$('motionShow');
   const pen=sample.getContext('2d'),key='reolink.motion.boxes.v1';
@@ -232,10 +203,6 @@ function watchMotion(frame,signal,t,select){
   const valid=b=>Array.isArray(b)&&b.length===4&&b.every(n=>Number.isFinite(n)&&n>=0&&n<=1)
     &&b[0]+b[2]<=1.000001&&b[1]+b[3]<=1.000001&&size(b)>=1/38400;
   let boxesSaved=[null,null],editing=-1,draft=null,start=null,visible=false,hideTimer;
-  try{
-    const saved=JSON.parse(localStorage.getItem(key));
-    if(Array.isArray(saved)&&saved.length===2)boxesSaved=saved.map(b=>valid(b)?b:null);
-  }catch{}
   let minArea,maxArea;
   const ready=()=>boxesSaved.every(valid)&&size(boxesSaved[0])<=size(boxesSaved[1]);
   function render(){
@@ -260,7 +227,9 @@ function watchMotion(frame,signal,t,select){
   }
   function update(){
     minArea=size(boxesSaved[0]);maxArea=size(boxesSaved[1]);
-    toggle.disabled=!ready()||editing>=0;
+    const locked=saving||clearing||version<0;
+    wipe.disabled=locked;
+    toggle.disabled=locked||!ready()||editing>=0;
     const pct=b=>b?(size(b)*100).toFixed(2)+'%':'—';
     area.textContent='MIN '+pct(boxesSaved[0])+' · MAX '+pct(boxesSaved[1]);
     $('motionWarning').textContent=editing>=0?t('Drag on live video, then save.','Dibuja en el video en vivo y guarda.'):
@@ -268,8 +237,8 @@ function watchMotion(frame,signal,t,select){
     draw.setAttribute('aria-pressed',String(editing===0));maximum.setAttribute('aria-pressed',String(editing===1));
     draw.textContent=editing===0?t('Save minimum','Guardar mínimo'):t('Draw minimum','Dibujar mínimo');
     maximum.textContent=editing===1?t('Save maximum','Guardar máximo'):t('Draw maximum','Dibujar máximo');
-    [draw,maximum].forEach((btn,i)=>btn.disabled=!!timer||(editing>=0&&(editing!==i||!draft||!!start)));
-    clear.disabled=!!timer;clear.textContent=editing>=0?t('Cancel','Cancelar'):t('Reset sizes','Restablecer tamaños');
+    [draw,maximum].forEach((btn,i)=>btn.disabled=locked||enabled||(editing>=0&&(editing!==i||!draft||!!start)));
+    clear.disabled=locked||enabled;clear.textContent=editing>=0?t('Cancel','Cancelar'):t('Reset sizes','Restablecer tamaños');
     show.disabled=editing>=0||!boxesSaved.some(Boolean);
     show.textContent=visible?t('Hide min/max boxes','Ocultar cuadros mín./máx.'):t('Show min/max boxes','Mostrar cuadros mín./máx.');
     render();
@@ -278,17 +247,14 @@ function watchMotion(frame,signal,t,select){
     clearTimeout(hideTimer);visible=true;update();
     if(ready()&&editing<0)hideTimer=setTimeout(()=>{visible=false;update()},120000);
   }
-  function persist(){
-    try{localStorage.setItem(key,JSON.stringify(boxesSaved))}catch{}
-  }
   function edit(i){
-    if(timer)return;
+    if(enabled||saving||version<0)return;
     if(editing===i){
       if(!draft||start)return;
       if(i===0&&boxesSaved[1]&&size(draft)>maxArea||i===1&&size(draft)<minArea){
         $('motionWarning').textContent=t('Minimum exceeds maximum. Draw again.','El mínimo supera el máximo. Dibuja otra vez.');return;
       }
-      boxesSaved[i]=draft;editing=-1;draft=null;persist();reveal();return;
+      const next=boxesSaved.slice();next[i]=draft;save(next,false);return;
     }
     const v=frame.nextElementSibling;
     if(v?.tagName!=='VIDEO'||v.readyState<2){
@@ -300,7 +266,7 @@ function watchMotion(frame,signal,t,select){
   draw.onclick=()=>edit(0);maximum.onclick=()=>edit(1);
   show.onclick=()=>{if(visible){visible=false;update()}else reveal()};
   clear.onclick=()=>{
-    if(editing<0){boxesSaved=[null,null];persist();visible=false}
+    if(editing<0){save([null,null],false);visible=false}
     start=draft=null;editing=-1;update();
   };
   function point(e){
@@ -324,59 +290,94 @@ function watchMotion(frame,signal,t,select){
   sample.onpointercancel=()=>{start=draft=null;update()};
   sample.redraw=render;
   signal.addEventListener('abort',()=>{clearTimeout(hideTimer);sample.hidden=true;sample.redraw=null},{once:true});
-  update();
-  function tick(){
-    const video=frame.nextElementSibling;
-    const now=Date.now();
-    if(now>=until)alert.hidden=true;
-    if(document.hidden||video?.tagName!=='VIDEO'||video.readyState<2||
-       video.paused||video.currentTime===lastTime){
-      reset();
-      status.textContent=t('Paused · waiting for live video','En pausa · esperando video en vivo');
-      return;
-    }
-    if(source!==video||video.currentTime<lastTime||video.currentTime-lastTime>2.5)reset();
-    source=video;lastTime=video.currentTime;
-    let pixels;
-    try{
-      ctx.drawImage(video,0,0,320,120);
-      pixels=ctx.getImageData(0,0,320,120).data;
-    }catch{
-      reset();status.textContent=t('Paused · cannot read video','En pausa · no se puede leer el video');return;
-    }
-    const current=new Uint8Array(38400);
-    for(let i=0;i<current.length;i++){
-      const k=i*4;
-      current[i]=(pixels[k]+2*pixels[k+1]+pixels[k+2])>>2;
-    }
-    const boxes=[];
-    const hits=previous?filterMotionArea(motionCells(previous,current),previous,current,minArea,maxArea,boxes):[];
-    previous=current;
-    status.textContent=t('Watching · 1 sample/sec','Vigilando · 1 muestra/s');
-    if(!hits.length)finish();
-    else{
-      if(!event&&nearbyMotion(last,hits)){
-        event=Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
-        notify(event,'start',recent);
-      }
-      recent=capture(video,boxes,now);
-    }
-    last=hits;
-  }
-  function stop(){
-    clearInterval(timer);timer=null;reset();alert.hidden=true;
-    status.textContent=t('Keep this page visible and unlocked.','Mantén esta página visible y la pantalla desbloqueada.');
-    toggle.checked=false;wipe.disabled=false;update();
-  }
-  stop();
-  toggle.onchange=()=>{
-    if(!toggle.checked||!ready()||editing>=0)return stop();
-    wipe.disabled=true;
-    timer=setInterval(tick,1000);update();tick();
+  const overlay=$('motionLive'),brush=overlay.getContext('2d');
+  let known=null,pollTimer,lastState,lastUpdate;
+  const messages={
+    off:t('Detection off','Detección desactivada'),
+    connecting:t('Connecting to camera…','Conectando con la cámara…'),
+    watching:t('Pi monitoring · 5 samples/s · continues offline','Pi vigilando · 5 muestras/s · sin navegador'),
+    retrying:t('Camera unavailable · retrying','Cámara no disponible · reintentando'),
+    full:t('Gallery full · clear events to resume','Galería llena · borra los eventos para continuar')
   };
-  document.addEventListener('visibilitychange',reset,{signal});
+  function paint(boxes){
+    overlay.hidden=!boxes.length||frame.nextElementSibling?.tagName!=='VIDEO';
+    brush.clearRect(0,0,960,360);
+    for(const [x,y,r,b] of boxes){
+      brush.strokeStyle='#ffde00';brush.lineWidth=3;
+      brush.strokeRect(x*3,y*3,(r-x)*3,(b-y)*3);
+    }
+  }
+  function accept(data){
+    if(signal.aborted||data.revision<version)return;
+    const changed=data.revision!==version;
+    if(changed){
+      version=data.revision;boxesSaved=data.boxes;enabled=data.enabled;
+      editing=-1;start=draft=null;
+    }
+    toggle.checked=enabled;
+    status.textContent=messages[data.state];
+    paint(data.live);
+    if(known!==null){
+      for(const [id,op,time] of data.alerts){
+        if(known.has(id+op))continue;
+        notify(id,op,time);
+        list().then(()=>{if(!signal.aborted&&selected===id)view(id)});
+      }
+      if(known.size&&!data.alerts.length)list();
+    }
+    if(!enabled||!data.alerts.length)alert.hidden=true;
+    if(selected!==null&&lastUpdate!==data.updated)view(selected);
+    lastUpdate=data.updated;
+    known=new Set(data.alerts.map(([id,op])=>id+op));
+    if(changed||lastState!==data.state)update();
+    lastState=data.state;
+  }
+  async function save(boxes,on){
+    if(saving||version<0)return;
+    saving=true;update();
+    try{
+      const data=await request({op:'monitor',revision:version,enabled:on,boxes});
+      if(signal.aborted)return;
+      accept(data);
+      if(!on)reveal();
+    }catch{
+      if(!signal.aborted){
+        version=-1;toggle.checked=enabled;
+        notice.textContent=t('Change not confirmed. Reloading Pi settings.','Cambio sin confirmar. Recargando ajustes de la Pi.');
+      }
+    }finally{saving=false;if(!signal.aborted)update()}
+  }
+  async function poll(){
+    if(signal.aborted)return;
+    const began=Date.now();
+    try{
+      if(!saving&&!document.hidden){
+        const data=await request({op:'monitor'});
+        if(signal.aborted||saving)return;
+        const initial=version<0;
+        accept(data);
+        if(initial&&data.revision===0){
+          let legacy;
+          try{legacy=JSON.parse(localStorage.getItem(key))}catch{}
+          if(Array.isArray(legacy)&&legacy.length===2&&legacy.every(valid)&&size(legacy[0])<=size(legacy[1]))
+            await save(legacy,false);
+        }
+      }
+    }catch{
+      if(!signal.aborted){
+        status.textContent=t('Pi unavailable · retrying','Pi no disponible · reintentando');
+        paint([]);lastState=null;
+      }
+    }finally{
+      if(!signal.aborted)pollTimer=setTimeout(poll,enabled&&lastState?Math.max(25,200-(Date.now()-began)):1000);
+    }
+  }
+  toggle.onchange=()=>save(boxesSaved,toggle.checked);
+  update();poll();
   signal.addEventListener('abort',()=>{
-    history.after(gallery);stop();sample.width=0;history.replaceChildren();panel.hidden=true;toggle.onchange=null;gallery.replaceChildren();alert.onclick=null;
+    clearTimeout(pollTimer);alert.hidden=overlay.hidden=true;
+    sound.onchange=null;audio?.close();
+    history.after(gallery);sample.width=0;history.replaceChildren();panel.hidden=true;toggle.onchange=null;emptyGallery();alert.onclick=null;
   },{once:true});
 }
 function stopCamera(){

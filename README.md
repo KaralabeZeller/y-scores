@@ -498,13 +498,28 @@ If startup fails the page falls back to snapshots. Leaving the page stops
 the preview. The separate Video preview still runs for ten seconds.
 
 Under **Reolink → Motion**, draw minimum and maximum example boxes and
-enable detection on one device. The browser samples live video once a second
-while visible. It compares bounding-box area across the entire scene.
-Keep the device unlocked. Re-enable after reloading. Alerts are silent and
-appear in the open page only. The Pi stores up to 200 events with boxed
+enable detection once. The Pi saves both guides and the switch across restarts.
+On first setup, open the browser and address used for calibration to import
+an existing valid pair of guides. Check the guides before enabling detection.
+The Pi samples the camera substream five times per second even after logout.
+Open pages draw live boxes over the video. A banner above the preview appears
+after one second of sustained motion and clears after one quiet second.
+Enable **Sound on motion** in each tab that should chime once per event.
+Detection pauses when the gallery reaches 200 events. The Pi saves boxed
 start and end JPEGs in the Reolink service state directory (motion.sqlite3).
-Stop detection before clearing the gallery. This never deletes video.
-Update both the admin and Reolink service for gallery support.
+The Pi holds about ten seconds of compressed main video in memory (16 MiB cap).
+After a second of sustained motion, it saves the original start time and a
+boxed preview. A background worker uses FFprobe and FFmpeg to replace each
+start and end preview with the closest available main-stream image. Stream
+timing can differ. If decoding fails or falls behind, the preview remains.
+Tap an event to expand or collapse its images. Tap an image to open it in a
+new tab. Older events keep their original resolution. Clearing the gallery
+also discards the end of any event already in progress. Monitoring stays
+enabled and video recordings are unaffected.
+To upgrade, update the main installation and rerun the Reolink installer above.
+The main virtual environment supplies NumPy and Pillow. For rollback, restore
+the previous main release and rerun its matching Reolink installer, preserving
+the service state directory. Older releases require an open browser for detection.
 
 The service stores the reusable login as plaintext in a private 0600 file
 at /var/lib/y-scores-reolink/login.json in its systemd StateDirectory (0700).

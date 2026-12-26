@@ -248,6 +248,7 @@ class Camera:
 
 _lock = threading.Lock()
 _camera = None
+_monitor = None
 
 
 def save_login(payload, config):
@@ -363,6 +364,10 @@ def stitching_presets(payload, camera):
 
 def execute(payload):
     global _camera
+    if isinstance(payload, dict) and payload.get('action') == 'events':
+        event = payload.get('event')
+        if isinstance(event, dict) and event.get('op') in ('monitor', 'clear') and _monitor:
+            return _monitor.control(event)
     with _lock:
         try:
             policy = json.loads(CONFIG.read_text()) if CONFIG.is_file() else {}
@@ -373,12 +378,16 @@ def execute(payload):
                 return dict(ready=ready, **{k: config.get(k, '') for k in ('host', 'user', 'fingerprint')})
             if action == 'login':
                 _camera = save_login(payload, policy)
+                if _monitor:
+                    _monitor.wake.set()
                 return {'ok': True}
             if not ready:
                 raise ValueError('Sign in to camera first')
             if action == 'guides':
                 return preview_guides(payload)
             if action == 'events' and isinstance(payload.get('event'), dict):
+                if payload['event'].get('op') not in ('list', 'view'):
+                    raise ValueError('Only the Pi detector can write events')
                 return motion_gallery(payload['event'])
             if not _camera or _camera.config != config:
                 _camera = Camera(config)
@@ -409,8 +418,7 @@ def execute(payload):
 _live = threading.Lock()
 
 
-def stream_video(output):
-    import subprocess
+def substream():
     from urllib.parse import quote
     with _lock:
         policy = json.loads(CONFIG.read_text()) if CONFIG.is_file() else {}
@@ -420,12 +428,19 @@ def stream_video(output):
         url = f"rtsp://{user}:{password}@{host}:554/Preview_01_sub"
     args = ['ffmpeg', '-nostdin', '-loglevel', 'error', '-protocol_whitelist', 'pipe,rtsp,tcp,udp,rtp',
             '-f', 'concat', '-safe', '0', '-i', 'pipe:0',
-            '-map', '0:v:0', '-an', '-c:v', 'copy', '-movflags', 'empty_moov+default_base_moof',
+            '-map', '0:v:0', '-an']
+    return args, f'file {url}\noption rtsp_transport tcp\noption timeout 6000000\n'.encode()
+
+
+def stream_video(output):
+    import subprocess
+    args, source = substream()
+    args += ['-c:v', 'copy', '-movflags', 'empty_moov+default_base_moof',
             '-frag_duration', '150000', '-flush_packets', '1', '-f', 'mp4', 'pipe:1']
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
         try:
-            proc.stdin.write(f'file {url}\noption rtsp_transport tcp\noption timeout 6000000\n'.encode())
+            proc.stdin.write(source)
             proc.stdin.close()
             while chunk := proc.stdout.read1(65536):
                 output.write(chunk)
@@ -461,6 +476,11 @@ class Control(socketserver.StreamRequestHandler):
 
 
 if __name__ == '__main__':
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from motion import Monitor
+    _monitor = Monitor(PROFILE.with_name('motion.sqlite3'), motion_gallery, substream)
+    threading.Thread(target=_monitor.run, daemon=True).start()
     endpoint = Path('/run/y-scores-reolink/control.sock')
     endpoint.unlink(missing_ok=True)
     with socketserver.ThreadingUnixStreamServer(str(endpoint), Control) as server:

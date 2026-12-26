@@ -19,7 +19,7 @@ def install():
     dest = Path('/opt/y-scores/reolink')
     unit = Path('/etc/systemd/system/y-scores-reolink.service')
     config = Path('/etc/y-scores-reolink.json')
-    files = ('reolink_camera.py', 'camera.js')
+    files = ('reolink_camera.py', 'camera.js', 'motion.py')
     if args.remove:
         if unit.exists():
             run('systemctl', 'disable', '--now', unit.name)
