@@ -345,6 +345,11 @@ body:has(.login:not([hidden])) { min-height:100vh; background:var(--bg) }
 @media(min-width:1280px){
   .workspace { max-width:1610px; padding-inline:clamp(22px,2.4vw,48px) }
   .page-body { display:grid; grid-template-columns:minmax(0,1fr) clamp(254px,19vw,318px); gap:22px; align-items:start }
+  .page-body:has(#pageGuide:not([open])) { grid-template-columns:minmax(0,1fr) 46px; gap:12px }
+  #pageGuide:not([open])>summary { justify-content:center; padding:12px 0 }
+  #pageGuide:not([open])>summary span[data-i18n] { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+  #pageGuide:not([open])>summary:after { display:none }
+  #pageGuide[open]>summary:after { content:'›' }
   .page-content { grid-column:1; grid-row:1 }
   #guidePanel { grid-column:2; grid-row:1; position:sticky; top:88px; max-height:calc(100vh - 105px); overflow:auto; scrollbar-width:thin }
   body[data-onboarding=true] .layout { max-width:1360px }

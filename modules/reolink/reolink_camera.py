@@ -283,6 +283,17 @@ def effective_config(config, profile):
     return config | profile
 
 
+def gallery_preview(data):
+    import io
+    from PIL import Image
+    with Image.open(io.BytesIO(data)) as image:
+        image.draft('RGB', (768, 288))
+        image.thumbnail((768, 432))
+        buf = io.BytesIO()
+        image.save(buf, 'JPEG', quality=80)
+        return buf.getvalue()
+
+
 def motion_gallery(event):
     import base64
     import sqlite3
@@ -292,6 +303,7 @@ def motion_gallery(event):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, start INTEGER, first BLOB, end INTEGER, last BLOB)')
         if op == 'list':
+            db.execute('CREATE INDEX IF NOT EXISTS event_summary ON events(start DESC,id,end)')
             return {'events': list(db.execute('SELECT id,start,end FROM events ORDER BY start DESC'))}
         if op == 'clear' and event.get('confirm') == 'CLEAR EVENTS':
             db.execute('DELETE FROM events')
@@ -299,11 +311,23 @@ def motion_gallery(event):
         uid = event.get('id', '')
         if not re.fullmatch('[0-9a-f]{32}', uid):
             raise ValueError('Invalid event')
-        if op == 'view':
+        if op == 'delete' and event.get('confirm') == 'DELETE EVENT':
+            db.execute('DELETE FROM events WHERE id=?', (uid,))
+            return {'ok': True}
+        if op == 'original':
+            column = { 'start':'first', 'end':'last' }.get(event.get('side'))
+            if not column:
+                raise ValueError('Invalid snapshot')
+            row = db.execute(f'SELECT {column} FROM events WHERE id=?', (uid,)).fetchone()
+            if not row or not row[0]:
+                raise ValueError('Unknown snapshot')
+            return {'jpeg':base64.b64encode(row[0]).decode()}
+        if op in ('view', 'preview'):
             row = db.execute('SELECT start,first,end,last FROM events WHERE id=?', (uid,)).fetchone()
             if not row:
                 raise ValueError('Unknown event')
-            return {'frames': [[ts, base64.b64encode(image).decode()] for ts,image in
+            encode = gallery_preview if op == 'preview' else bytes
+            return {'frames': [[ts, base64.b64encode(encode(image)).decode()] for ts,image in
                                (row[:2], row[2:]) if image]}
         if op not in ('start', 'end'):
             raise ValueError('Invalid operation')
@@ -379,11 +403,23 @@ def clock_snapshot(camera):
                 difference=int((other-local).total_seconds()))
 
 
+def sync_clock(camera):
+    from datetime import datetime
+    settings = camera.call('GetTime', {})['value']
+    fields = dict(settings['Time'])
+    fields.pop('isDst', None)
+    now = datetime.now()
+    fields.update(year=now.year, mon=now.month, day=now.day,
+                  hour=now.hour, min=now.minute, sec=now.second)
+    camera.call('SetTime', {'Time': fields, 'Dst': settings['Dst']})
+    return clock_snapshot(camera)
+
+
 def execute(payload):
     global _camera
     if isinstance(payload, dict) and payload.get('action') == 'events':
         event = payload.get('event')
-        if isinstance(event, dict) and event.get('op') in ('monitor', 'clear') and _monitor:
+        if isinstance(event, dict) and event.get('op') in ('monitor', 'clear', 'delete') and _monitor:
             return _monitor.control(event)
     with _lock:
         try:
@@ -403,7 +439,7 @@ def execute(payload):
             if action == 'guides':
                 return preview_guides(payload)
             if action == 'events' and isinstance(payload.get('event'), dict):
-                if payload['event'].get('op') not in ('list', 'view'):
+                if payload['event'].get('op') not in ('list', 'view', 'preview', 'original'):
                     raise ValueError('Only the Pi detector can write events')
                 return motion_gallery(payload['event'])
             if not _camera or _camera.config != config:
@@ -416,6 +452,8 @@ def execute(payload):
                 return _camera.call('Snap')
             if action == 'clock':
                 return clock_snapshot(_camera)
+            if action == 'syncClock':
+                return sync_clock(_camera)
             if action == 'read':
                 result = {}
                 for name in [*FIELDS, 'Storage']:

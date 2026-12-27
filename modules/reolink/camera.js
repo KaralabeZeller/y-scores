@@ -40,6 +40,8 @@ document.querySelector('[data-page="reolink"]').innerHTML=`        <div class="s
 #motionLog{padding:0;list-style:none;display:grid;gap:6px;overflow:auto;max-height:65vh;scroll-margin-top:40vh}
 #motionLog button{display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;font-variant-numeric:tabular-nums}
 #motionLog span{font-size:13px;color:var(--muted)}
+#motionGallery{grid-column:1/-1}
+#motionLog button[data-event-id]{flex-wrap:wrap}
 #motionGallery>div{border-radius:10px;background:var(--subtle);overflow:hidden;margin:8px 0}
 #motionGallery p{font-size:13px;font-weight:600;margin:10px 12px}
 #motionGallery img{display:block}
@@ -103,15 +105,44 @@ function watchMotion(frame,signal,t,select){
   let enabled=false,clearing=false,saving=false,version=-1;
   const gallery=$('motionGallery'),notice=$('motionNotice'),wipe=$('motionClearAll');
   const sound=$('motionSound');
-  $('motionSoundLabel').textContent=t('Sound on motion (this tab)','Sonido al detectar movimiento (esta pestaña)');
-  let audio;
-  sound.checked=false;
-  sound.onchange=async()=>{
-    if(!sound.checked)return;
+  const soundLabel=$('motionSoundLabel');
+  const soundTitle=t('Sound on motion','Sonido al detectar movimiento');
+  soundLabel.textContent=soundTitle;
+  let audio,soundVersion=-1,soundSaved=false,soundSaving=false;
+  sound.checked=false;sound.disabled=true;
+  function unlockAudio(){
+    if(!sound.checked||signal.aborted||audio?.state==='running')return;
     try{
       audio??=new AudioContext();
-      await audio.resume();
-    }catch{sound.checked=false;notice.textContent=t('Audio unavailable','Audio no disponible')}
+      const refresh=()=>{
+        if(!signal.aborted)soundLabel.textContent=sound.checked&&audio.state!=='running'
+          ?soundTitle+t(' · Tap the page to allow audio',' · Toca la página para permitir audio'):soundTitle;
+      };
+      audio.onstatechange=refresh;
+      refresh();
+      audio.resume().then(refresh,refresh);
+    }catch{soundLabel.textContent=t('Audio unavailable','Audio no disponible')}
+  }
+  for(const type of ['click','keydown'])document.addEventListener(type,unlockAudio,{signal});
+  function restoreSound(data){
+    if(data.soundRevision<soundVersion||signal.aborted)return;
+    soundVersion=data.soundRevision;
+    sound.checked=soundSaved=data.sound;
+    sound.disabled=false;
+    if(!sound.checked)soundLabel.textContent=soundTitle;
+    else unlockAudio();
+  }
+  sound.onchange=async()=>{
+    soundSaving=true;sound.disabled=true;
+    unlockAudio();
+    try{
+      restoreSound(await request({op:'monitor',sound:sound.checked,soundRevision:soundVersion}));
+    }catch{
+      if(!signal.aborted){
+        sound.checked=soundSaved;sound.disabled=false;soundVersion=-1;
+        notice.textContent=t('Sound setting not confirmed','Ajuste de sonido sin confirmar');
+      }
+    }finally{soundSaving=false}
   };
   function chime(){
     if(!sound.checked||audio?.state!=='running')return;
@@ -123,10 +154,26 @@ function watchMotion(frame,signal,t,select){
     tone.connect(gain).connect(audio.destination);
     tone.start(now);tone.stop(now+.41);
   }
-  const photos=[];
+  const previews=new Map();
+  let viewVersion=0;
+  async function original(id,side){
+    const tab=window.open('about:blank','_blank');
+    if(!tab){notice.textContent=t('Allow pop-ups to open photos','Permite ventanas emergentes para abrir fotos');return}
+    tab.opener=null;
+    tab.document.body.textContent=t('Loading original…','Cargando original…');
+    try{
+      const {jpeg}=await request({op:'original',id,side});
+      if(tab.closed)return;
+      const raw=atob(jpeg),bytes=new Uint8Array(raw.length);
+      for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+      const blob=new Blob([bytes],{type:'image/jpeg'});
+      const url=URL.createObjectURL(blob);
+      tab.location.replace(url);
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+    }catch{tab.close();failed()}
+  }
   function emptyGallery(){
     gallery.replaceChildren();
-    for(const url of photos.splice(0))URL.revokeObjectURL(url);
   }
   const request=body=>api('/api/reolink/events',body);
   let selected=null,revision=0;
@@ -135,8 +182,9 @@ function watchMotion(frame,signal,t,select){
     if(!signal.aborted)notice.textContent=t('Gallery unavailable or full. Check connection and storage.','Galería no disponible o llena. Revisa la conexión y el espacio.');
   }
   async function view(id){
+    const version=++viewVersion;
     selected=id;
-    for(const b of history.querySelectorAll('button')){
+    for(const b of history.querySelectorAll('button[data-event-id]')){
       const match=b.dataset.eventId===String(id);b.setAttribute('aria-pressed',String(match));
       b.setAttribute('aria-expanded',String(match));
       if(match)b.parentElement.append(gallery);
@@ -144,8 +192,16 @@ function watchMotion(frame,signal,t,select){
     emptyGallery();
     if(id===null){history.after(gallery);return}
     try{
-      const {frames}=await request({op:'view',id});
-      if(signal.aborted||selected!==id)return;
+      let frames=previews.get(id);
+      if(!frames){
+        gallery.textContent=t('Loading previews…','Cargando vistas previas…');
+        ({frames}=await request({op:'preview',id}));
+      }
+      if(signal.aborted||selected!==id||version!==viewVersion)return;
+      if(frames.length===2){
+        previews.set(id,frames);
+        if(previews.size>24)previews.delete(previews.keys().next().value);
+      }
       emptyGallery();
       gallery.style.cssText='display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px';
       frames.forEach(([time,data],i)=>{
@@ -153,19 +209,20 @@ function watchMotion(frame,signal,t,select){
         title.textContent=(i?t('End','Fin'):t('Start','Inicio'))+' · '+clock(time);
         img.alt=title.textContent;img.style.width='100%';img.src='data:image/jpeg;base64,'+data;
         const link=document.createElement('a');
-        const bytes=Uint8Array.from(atob(data),c=>c.charCodeAt(0));
-        link.href=URL.createObjectURL(new Blob([bytes],{type:'image/jpeg'}));
-        photos.push(link.href);
+        link.href='#';
+        link.onclick=e=>{e.preventDefault();original(id,i?'end':'start')};
         link.target='_blank';link.rel='noopener noreferrer';link.append(img);
         const card=document.createElement('div');card.append(title,link);gallery.append(card);
       });
-    }catch{failed()}
+    }catch{if(version===viewVersion){emptyGallery();failed()}}
   }
   async function list(){
     const seq=++revision;
     try{
       const {events}=await request({op:'list'});
       if(signal.aborted||seq!==revision)return;
+      const ids=new Set(events.map(row=>row[0]));
+      for(const id of previews.keys())if(!ids.has(id))previews.delete(id);
       history.after(gallery);history.replaceChildren();
       if(selected!==null&&!events.some(([id])=>id===selected)){selected=null;emptyGallery()}
       notice.textContent=events.length+' / 200 '+t('saved events','eventos guardados');
@@ -181,7 +238,22 @@ function watchMotion(frame,signal,t,select){
           if(selected===id){view(null);return}
           view(id);button.scrollIntoView({block:'center'});
         };
-        li.append(button);history.append(li);if(selected===id)li.append(gallery);
+        const remove=document.createElement('button');
+        remove.type='button';remove.className='secondary';
+        remove.textContent=t('Delete','Eliminar');
+        remove.setAttribute('aria-label',remove.textContent+' '+clock(start));
+        remove.onclick=async()=>{
+          if(!confirm(t('Delete this event and its photos?','¿Eliminar este evento y sus fotos?')+' '+clock(start)))return;
+          remove.disabled=true;
+          try{
+            await request({op:'delete',id,confirm:'DELETE EVENT'});
+            previews.delete(id);
+            if(selected===id)view(null);
+            await list();
+          }catch{remove.disabled=false;failed()}
+        };
+        li.style.cssText='display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px';
+        li.append(button,remove);history.append(li);if(selected===id)li.append(gallery);
       }
     }catch{failed()}
   }
@@ -193,6 +265,7 @@ function watchMotion(frame,signal,t,select){
     clearing=true;update();
     try{
       await request({op:'clear',confirm:'CLEAR EVENTS'});
+      previews.clear();
       selected=null;alert.hidden=true;emptyGallery();await list();
     }catch{failed()}finally{clearing=false;update()}
   };
@@ -299,7 +372,7 @@ function watchMotion(frame,signal,t,select){
   sample.redraw=render;
   signal.addEventListener('abort',()=>{clearTimeout(hideTimer);sample.hidden=true;sample.redraw=null},{once:true});
   const overlay=$('motionLive'),brush=overlay.getContext('2d');
-  let known=null,pollTimer,lastState,lastUpdate;
+  let known=null,pollTimer,lastState;
   const messages={
     off:t('Detection off','Detección desactivada'),
     connecting:t('Connecting to camera…','Conectando con la cámara…'),
@@ -317,6 +390,7 @@ function watchMotion(frame,signal,t,select){
   }
   function accept(data){
     if(signal.aborted||data.revision<version)return;
+    if(!soundSaving&&Number.isInteger(data.soundRevision)&&data.soundRevision>soundVersion)restoreSound(data);
     const changed=data.revision!==version;
     if(changed){
       version=data.revision;boxesSaved=data.boxes;enabled=data.enabled;
@@ -334,8 +408,6 @@ function watchMotion(frame,signal,t,select){
       if(known.size&&!data.alerts.length)list();
     }
     if(!enabled||!data.alerts.length)alert.hidden=true;
-    if(selected!==null&&lastUpdate!==data.updated)view(selected);
-    lastUpdate=data.updated;
     known=new Set(data.alerts.map(([id,op])=>id+op));
     if(changed||lastState!==data.state)update();
     lastState=data.state;
@@ -989,6 +1061,28 @@ async function startCamera(edit=false){
     const root=$('cameraControls');
     root.replaceChildren(bar);
     let clockRequest=0;
+    function addClockSync(panel,disabled){
+      const sync=document.createElement('button'),result=document.createElement('output');
+      const row=document.createElement('div');
+      row.className='actions';
+      sync.type='button';sync.className='secondary';sync.disabled=disabled;
+      sync.textContent=t('Sync time from Pi','Sincronizar hora con la Pi');
+      result.hidden=true;
+      sync.onclick=async()=>{
+        result.hidden=false;
+        sync.disabled=true;
+        result.textContent=t('Synchronizing…','Sincronizando…');
+        try{
+          const {difference}=await api('/api/reolink',{action:'syncClock'});
+          if(!Number.isFinite(difference))throw Error();
+          result.textContent=(Math.abs(difference)<=1?t('Synchronized. ','Sincronizado. '):'')+
+            t('Camera minus Pi','Cámara menos Pi')+' '+difference+' s';
+        }catch{
+          result.textContent=t('Could not verify camera time. Check Motion.','No se pudo verificar la hora. Revisa Movimiento.');
+        }finally{sync.disabled=false}
+      };
+      row.append(sync,result);panel.append(row);
+    }
     async function clocks(){
       const request=++clockRequest;
       const area=$('motionClocks');
@@ -1026,6 +1120,7 @@ async function startCamera(edit=false){
         label.textContent=name;input.disabled=true;label.append(input);form.append(label);
       }
       panel.append(form);
+      if(id==='Display')addClockSync(panel,true);
     }
     const localControls=[$('motionToggle').closest('label'),$('motionSound').closest('label'),...$('motionDraw').parentElement.querySelectorAll('button')];
     function lockSettings(locked){
@@ -1049,6 +1144,7 @@ async function startCamera(edit=false){
       if(id==='Stitch')addGuides(panel);
       if(id==='Storage'&&available.length)addRecording(panel);
       for(const key of available)panel.append(section(key,data[key]));
+      if(id==='Display')addClockSync(panel,false);
       if(id==='Stitch')addPresets(panel,panel.querySelector('form'));
       if(id==='Storage'&&!available.length)panel.textContent=t('No accessible SD card.','No hay tarjeta SD accesible.');
     }

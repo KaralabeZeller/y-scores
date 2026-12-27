@@ -11,6 +11,79 @@ from motion import Monitor, Detector, changes, limits
 
 
 class MotionTest(unittest.TestCase):
+    def test_sync_preserves_camera_preferences_and_reads_back(self):
+        from unittest.mock import Mock
+        from datetime import datetime
+        device = Mock()
+        settings = dict(Time=dict(timeZone=21600,hourFmt=0,timeFmt='YYYY/MM/DD',isDst=0),
+                        Dst=dict(enable=0))
+        device.call.return_value = dict(value=settings)
+        with patch('datetime.datetime') as dt, patch.object(camera,'clock_snapshot') as read:
+            dt.now.return_value = datetime(2026,12,27,1,23,45)
+            self.assertIs(camera.sync_clock(device),read.return_value)
+            read.assert_called_once_with(device)
+        device.call.assert_called_with('SetTime',dict(Dst=settings['Dst'],Time=dict(
+            timeZone=21600,hourFmt=0,timeFmt='YYYY/MM/DD',year=2026,mon=12,day=27,hour=1,min=23,sec=45)))
+
+    def test_faint_motion_extends_only_a_confirmed_track(self):
+        for confirmed in (False,True):
+            events = []
+            detector = Detector(self.boxes,events.append)
+            for i in range(24):
+                im = Image.new('RGB',(960,360))
+                if 1<=i<=17:
+                    x = 60+i*15
+                    level = 90 if confirmed and i<=7 else 14
+                    ImageDraw.Draw(im).rectangle((x,120,x+39,164),fill=(level,)*3)
+                detector.sample(im,i*200)
+            self.assertEqual([e['time'] for e in events],[200,3400] if confirmed else [])
+
+    def test_exit_and_distant_motion_keep_last_visible_frame(self):
+        events = []
+        d = Detector([[0,0,.01,.01],[0,0,.5,.5]],events.append)
+        for i in range(17):
+            im = Image.new('RGB',(960,360))
+            if 1<=i<=10:
+                ImageDraw.Draw(im).rectangle((720+24*(i-1),150,743+24*(i-1),197),fill='white')
+            if i == 12:
+                ImageDraw.Draw(im).rectangle((50,50,100,100),fill='white')
+            d.sample(im,i*200)
+        self.assertEqual([e['time'] for e in events],[200,2000])
+        self.assertGreaterEqual(events[-1]['boxes'][0][0],310)
+
+    def test_frame_match_prefers_subject_and_rejects_empty(self):
+        import numpy as np
+        from motion import MainFrames
+        frames = np.zeros((3,120,320),np.uint8)
+        frames[1,30:44,80:92] = 180
+        event = dict(reference=frames[1].copy(),boxes=[(80,30,92,44)])
+        self.assertEqual(MainFrames.match(event,frames),1)
+        self.assertIsNone(MainFrames.match(event,frames[:1]))
+
+    def test_preview_and_delete_one(self):
+        import base64, io
+        monitor = Monitor(self.path, camera.motion_gallery, None)
+        d = Detector(self.boxes, monitor.save)
+        for key in ('a','b'):
+            d.uid = key*32
+            d.last = Image.new('RGB',(960,360)),[],1000
+            d.write('start')
+            if key=='a':
+                d.finish()
+        call = camera.motion_gallery
+        uid = 'a'*32
+        preview = call(dict(op='preview',id=uid))['frames']
+        self.assertEqual(len(preview),2)
+        self.assertEqual(Image.open(io.BytesIO(base64.b64decode(preview[0][1]))).width,768)
+        self.assertEqual(call(dict(op='original',id=uid,side='start'))['jpeg'],
+                         call(dict(op='view',id=uid))['frames'][0][1])
+        with self.assertRaises(ValueError):
+            monitor.control(dict(op='delete',id=uid))
+        monitor.control(dict(op='delete',id='b'*32,confirm='DELETE EVENT'))
+        d.finish()
+        self.assertEqual([e[0] for e in call(dict(op='list'))['events']], [uid])
+        self.assertTrue(all(a[0]==uid for a in monitor.alerts))
+
     def test_low_contrast_motion(self):
         previous = np.zeros((120, 320), dtype=np.uint8)
         for delta in (15, 16):
@@ -27,6 +100,23 @@ class MotionTest(unittest.TestCase):
         profile.start()
         self.addCleanup(profile.stop)
         self.boxes = [[0,0,.03,.04],[.1,.1,.5,.5]]
+
+    def test_sound_survives_restart_without_resetting_detector(self):
+        make = lambda: Monitor(self.path, camera.motion_gallery, None)
+        m = make()
+        m.control(dict(op='monitor', enabled=True, boxes=self.boxes, revision=0))
+        settings = m.settings
+        change = dict(op='monitor', sound=True, soundRevision=0)
+        m.control(change)
+        self.assertIs(m.settings, settings)
+        restored = make()
+        with self.assertRaises(ValueError):
+            restored.control(change)
+        data = restored.control(dict(op='monitor'))
+        self.assertTrue(data['sound'] and data['enabled'])
+        self.assertEqual(data['boxes'], self.boxes)
+        restored.control(dict(change, sound=False, soundRevision=1))
+        self.assertFalse(make().control(dict(op='monitor'))['sound'])
 
     def test_restart_and_invalid(self):
         make = lambda: Monitor(self.path, camera.motion_gallery, None)

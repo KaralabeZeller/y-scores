@@ -36,13 +36,13 @@ def limits(boxes):
     return areas
 
 
-def changes(previous, current, areas):
-    mask = np.abs(current.astype(np.int16) - previous) >= 16
+def changes(previous, current, areas, threshold=16, pixels=42):
+    mask = np.abs(current.astype(np.int16) - previous) >= threshold
     if mask.mean() > .30:
         return [], set()
     cells = mask.reshape(15, 8, 40, 8).sum(axis=(1, 3))
     blocks = np.stack([cells[y:y+14, x:x+39] for y in range(2) for x in range(2)])
-    pending = set(zip(*np.nonzero(((blocks >= 7).sum(axis=0) >= 2) & (blocks.sum(axis=0) >= 42))))
+    pending = set(zip(*np.nonzero(((blocks >= min(7,pixels//5)).sum(axis=0) >= 2) & (blocks.sum(axis=0) >= pixels))))
     boxes, hits = [], set()
     while pending:
         group = [pending.pop()]
@@ -67,10 +67,11 @@ class Detector:
         self.areas = limits(boxes)
         self.save = save
         self.previous = self.last = self.uid = None
-        self.hits = set()
         self.candidate = None
         self.count = 0
         self.quiet = 0
+        self.track = self.background = None
+        self.history = deque(maxlen=6)
 
     def write(self, op):
         frame, boxes, ts = self.last
@@ -80,7 +81,9 @@ class Detector:
             pen.rectangle((x*3, y*3, r*3-1, b*3-1), outline='#ffde00', width=3)
         buf = io.BytesIO()
         image.save(buf, 'JPEG', quality=76)
-        self.save(dict(op=op, id=self.uid, time=ts, boxes=boxes, jpeg=base64.b64encode(buf.getvalue()).decode()))
+        self.save(dict(op=op, id=self.uid, time=ts, boxes=boxes,
+                       reference=np.asarray(frame.resize((320,120)).convert('L')),
+                       jpeg=base64.b64encode(buf.getvalue()).decode()))
 
     def finish(self):
         if self.uid:
@@ -92,7 +95,54 @@ class Detector:
         previous, self.previous = self.previous, current
         if previous is None:
             return []
+        self.history.append(previous)
         boxes, hits = changes(previous, current, self.areas)
+        if self.uid:
+            # Once confirmed, follow smaller, slower motion against the
+            # pre-crossing scene, only near the last visible subject.
+            a,b,c,d = self.track
+            region = np.s_[max(0,b-14):d+14,max(0,a-18):c+18]
+            local = current.copy()
+            local[region] = self.background[region]
+            tracked,_ = changes(local,current,[self.areas[0]/3,self.areas[1]],10,16)
+            moving = abs(current.astype(np.int16)-previous)>=9
+            supported = moving & (abs(current.astype(np.int16)-local)>=10)
+            tracked = [(x,y,r,t) for x,y,r,t in tracked
+                       if supported[y:t,x:r].sum() >= max(6,(r-x)*(t-y)*.04)]
+            if tracked and moving.mean()<.3:
+                box = min(tracked,key=lambda q:(q[0]+q[2]-a-c)**2+(q[1]+q[3]-b-d)**2)
+                self.track = box
+                self.last = frame,[box],ts
+                self.quiet = 0
+                return [box]
+        if boxes:
+            if self.uid or self.candidate:
+                a,b,c,d = self.track
+                nearby = [box for box in boxes if box[0]<=c+32 and box[2]>=a-32
+                          and box[1]<=d+24 and box[3]>=b-24]
+                if nearby or self.uid:
+                    boxes = sorted(nearby, key=lambda q: (q[0]+q[2]-a-c)**2+(q[1]+q[3]-b-d)**2)
+                else:
+                    self.candidate = None
+            if not self.uid and not self.candidate:
+                self.background = self.history[0]
+                boxes.sort(key=lambda q: -(q[2]-q[0])*(q[3]-q[1]))
+            # A disappearance also changes pixels. Keep only changes with
+            # foreground still visible relative to the pre-event scene.
+            visible = []
+            for x,y,r,b in boxes:
+                patch = current[y:b,x:r].astype(np.int16)
+                changed = abs(patch-previous[y:b,x:r]) >= 16
+                foreground = abs(patch-self.background[y:b,x:r]) >= 16
+                if (foreground & changed).sum() >= max(8, .15*changed.sum()):
+                    yy,xx = np.nonzero(foreground)
+                    visible.append(tuple(map(int,(x+xx.min(),y+yy.min(),x+xx.max()+1,y+yy.max()+1))))
+                    break
+            boxes = visible
+            if boxes:
+                self.track = boxes[0]
+            else:
+                hits = set()
         if not hits:
             self.candidate = None
             self.quiet += 1
@@ -101,13 +151,11 @@ class Detector:
         else:
             self.quiet = 0
             if not self.uid:
-                if self.candidate is None or not any(abs(y-a)<=3 and abs(x-b)<=4
-                                                     for y,x in hits for a,b in self.hits):
+                if self.candidate is None:
                     self.candidate = frame, boxes, ts
                     self.count = 1
                 else:
                     self.count += 1
-                self.hits = hits
                 if self.count < 6 or ts - self.candidate[2] < 1000:
                     return []
                 self.last, self.candidate = self.candidate, None
@@ -118,7 +166,6 @@ class Detector:
                     self.uid = None
                     raise
             self.last = frame, boxes, ts
-        self.hits = hits
         return boxes if self.uid else []
 
 
@@ -182,6 +229,20 @@ class MainFrames:
                 pass  # The boxed substream image is already in the gallery.
 
     @staticmethod
+    def match(event, frames):
+        # Compare local appearance so static surroundings cannot dominate.
+        scores = []
+        for x,y,r,b in event['boxes']:
+            region = np.s_[y:b,x:r]
+            ref = event['reference'][region].astype(np.int16)
+            scores.append(abs(frames[:,y:b,x:r]-ref).mean(axis=(1,2)))
+        if not scores or not len(frames):
+            return None
+        error = np.max(scores,axis=0)
+        best = int(error.argmin())
+        return best if error[best] <= 12 else None
+
+    @staticmethod
     def extract(event, chunks):
         # Match arrival times. The fps filter holds a substream sample for
         # roughly one sample period. Seek by stream PTS, not by byte rate.
@@ -211,8 +272,20 @@ class MainFrames:
         if nearest is None or nearest[0]>350:
             return
         _,key,pts = nearest
-        result = subprocess.run(['ffmpeg','-loglevel','quiet','-copyts','-threads','2','-f','mpegts',
-            '-i','pipe:0','-vf',f'select=gte(t\\,{pts}-0.001)','-frames:v','1','-f','image2pipe',
+        start = float(pts)-.65
+        keys = [int(p['pos']) for p in packets if 'K' in p['flags'] and 'pos' in p
+                and 'pts_time' in p and start-3 <= float(p['pts_time']) <= start]
+        if keys:
+            key = keys[-1]
+        cmd = ['ffmpeg','-loglevel','quiet','-copyts','-threads','2','-f','mpegts','-i','pipe:0','-vf']
+        window = f"select='between(t,{start},{float(pts)+.65})'"
+        raw = subprocess.run(cmd+[window+',scale=320:120:flags=area,format=gray',
+            '-vsync','0','-frames:v','48','-f','rawvideo','pipe:1'],
+            input=data[key:],stdout=subprocess.PIPE,timeout=15,check=True).stdout
+        best = MainFrames.match(event,np.frombuffer(raw,np.uint8).reshape(-1,120,320))
+        if best is None:
+            return  # Leave the exact boxed detection frame in the gallery.
+        result = subprocess.run(cmd+[window+f",select='eq(n,{best})'",'-frames:v','1','-f','image2pipe',
             '-vcodec','png','pipe:1'],input=data[key:],stdout=subprocess.PIPE,timeout=12,check=True)
         image = Image.open(io.BytesIO(result.stdout)).convert('RGB')
         w,h = image.size
@@ -261,18 +334,33 @@ class Monitor:
             db.execute('CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, data TEXT)')
             row = db.execute('SELECT data FROM settings WHERE id=1').fetchone()
             self.settings = json.loads(row[0]) if row else dict(boxes=[None,None], enabled=False, revision=0)
+            row = db.execute('SELECT data FROM settings WHERE id=2').fetchone()
+            self.sound = json.loads(row[0]) if row else dict(sound=False, soundRevision=0)
             if self.settings['enabled']:
                 self.state = 'connecting'
 
     def control(self, event):
         with self.lock:
-            if event['op'] == 'clear':
+            if event['op'] in ('clear', 'delete'):
                 result = self.gallery(event)
-                self.open_event = None
-                self.alerts.clear()
+                if event['op'] == 'clear':
+                    self.open_event = None
+                    self.alerts.clear()
+                else:
+                    if self.open_event == event['id']:
+                        self.open_event = None
+                    self.alerts = deque((a for a in self.alerts if a[0] != event['id']), maxlen=12)
                 if self.state == 'full':
                     self.wake.set()
                 return result
+            if 'sound' in event:
+                if (type(event['sound']) is not bool or 'revision' in event or
+                        event.get('soundRevision') != self.sound['soundRevision']):
+                    raise ValueError('Invalid or stale sound setting')
+                saved = dict(sound=event['sound'], soundRevision=self.sound['soundRevision']+1)
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute('INSERT OR REPLACE INTO settings VALUES (2,?)', (json.dumps(saved),))
+                self.sound = saved
             if 'revision' in event:
                 if event['revision'] != self.settings['revision']:
                     raise ValueError('Stale configuration')
@@ -287,7 +375,7 @@ class Monitor:
                 self.state = 'connecting' if enabled else 'off'
                 self.boxes = []
                 self.wake.set()
-            return dict(self.settings, state=self.state, busy=self.busy, samples=self.samples,
+            return dict(self.settings, **self.sound, state=self.state, busy=self.busy, samples=self.samples,
                         updated=self.main.updated if self.main else 0, live=self.boxes, alerts=list(self.alerts))
 
     def save(self, event):
