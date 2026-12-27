@@ -553,17 +553,26 @@ async function startCamera(edit=false){
       await opened;
       const buffer=media.addSourceBuffer('video/mp4; codecs="avc1.640033"');
       video.onerror=stop;
+      let lastTime=-1,advancedAt=0;
       const remember=setInterval(()=>{
-        if(!shown||!state.hidden||video.readyState<2||!video.videoWidth)return;
+        if(!shown||run.signal.aborted)return;
+        if(video.currentTime===lastTime||video.readyState<2||!video.videoWidth){
+          if(performance.now()-advancedAt>=2000)pending(video);
+          return;
+        }
+        lastTime=video.currentTime;
+        advancedAt=performance.now();
+        if(!state.hidden)visibleFrame();
         if(still.width!==video.videoWidth||still.height!==video.videoHeight){
           still.width=video.videoWidth;still.height=video.videoHeight;
         }
         still.getContext('2d').drawImage(video,0,0);
       },250);
       run.signal.addEventListener('abort',()=>clearInterval(remember),{once:true});
-      video.onwaiting=()=>{if(shown&&!run.signal.aborted)pending(video)};
       video.onplaying=()=>{
         if(run.signal.aborted)return;
+        if(shown)return;
+        advancedAt=performance.now();
         visibleFrame();
         shown=true;
         if(video.videoWidth&&video.videoHeight){
