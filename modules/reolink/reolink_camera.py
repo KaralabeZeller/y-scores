@@ -492,7 +492,12 @@ def substream():
 def stream_video(output):
     import subprocess
     args, source = substream()
-    args += ['-c:v', 'copy', '-movflags', 'empty_moov+default_base_moof',
+    # Limit only the Wi-Fi preview. Keep the detector's shared source intact.
+    args += ['-vf', 'fps=10,scale=960:360:flags=fast_bilinear,setsar=1',
+            '-c:v', 'libx264', '-threads', '2', '-preset', 'veryfast', '-tune', 'zerolatency',
+            '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-level:v', '5.1',
+            '-g', '10', '-b:v', '400k', '-maxrate', '480k', '-bufsize', '240k',
+            '-movflags', 'empty_moov+default_base_moof',
             '-frag_duration', '150000', '-flush_packets', '1', '-f', 'mp4', 'pipe:1']
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:

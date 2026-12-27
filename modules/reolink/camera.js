@@ -96,7 +96,7 @@ document.querySelector('[data-page="reolink"]').innerHTML=`        <div class="s
         </div>
 `;
 $('cameraReload').textContent=setupCopy[language].cameraReload;
-let cameraRun=null,activeGroup='Display';
+let cameraRun=null,activeGroup='Motion';
 function watchMotion(frame,signal,t,select){
   const panel=$('cameraMotion'),toggle=$('motionToggle'),status=$('motionStatus');
   const alert=$('motionBanner'),history=$('motionLog');
@@ -1056,8 +1056,9 @@ async function startCamera(edit=false){
     };
     const bar=document.createElement('div'), panels=[];
     bar.className='actions';
-    const menus={Display:[t('Display','Pantalla'),'Image'],Light:[t('Light','Luz'),'WhiteLed','IrLights','Isp'],
-      Stitch:[names.Stitch,'Stitch'],Motion:[t('Motion','Movimiento')],Storage:[t('Storage','Almacenamiento'),'Storage']};
+    const menus={Motion:[t('Motion','Movimiento')],Display:[t('Display','Pantalla'),'Image'],
+      Light:[t('Light','Luz'),'WhiteLed','IrLights','Isp'],Stitch:[names.Stitch,'Stitch'],
+      Storage:[t('Storage','Almacenamiento'),'Storage']};
     const root=$('cameraControls');
     root.replaceChildren(bar);
     let clockRequest=0;
