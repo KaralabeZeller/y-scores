@@ -11,6 +11,18 @@ from motion import Monitor, Detector, changes, limits
 
 
 class MotionTest(unittest.TestCase):
+    def test_display_padding(self):
+        from motion import display_box, draw_boxes
+        box = (100, 40, 140, 64)
+        self.assertEqual(display_box(box), (95, 37, 145, 67))
+        self.assertEqual(display_box((0,0,320,120)), (0,0,320,120))
+        self.assertAlmostEqual(display_box((10,10,13,15))[0], 9.625)
+        for scale in (3, 12):
+            im = Image.new('RGB',(320*scale,120*scale))
+            draw_boxes(im,[box])
+            self.assertEqual(im.getbbox(),(95*scale,37*scale,145*scale,67*scale))
+            self.assertEqual(im.getpixel((100*scale,40*scale)),(0,0,0))
+
     def test_sync_preserves_camera_preferences_and_reads_back(self):
         from unittest.mock import Mock
         from datetime import datetime

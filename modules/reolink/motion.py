@@ -62,6 +62,21 @@ def changes(previous, current, areas, threshold=16, pixels=42):
     return boxes, hits
 
 
+def display_box(box):
+    """Add 12.5% per edge only when presenting a detection."""
+    x, y, r, b = box
+    dx, dy = (r-x)/8, (b-y)/8
+    return max(0,x-dx), max(0,y-dy), min(320,r+dx), min(120,b+dy)
+
+
+def draw_boxes(image, boxes):
+    w, h = image.size
+    pen = ImageDraw.Draw(image)
+    for x,y,r,b in map(display_box, boxes):
+        pen.rectangle((round(x*w/320),round(y*h/120),round(r*w/320)-1,round(b*h/120)-1),
+                      outline='#ffde00',width=max(3,w//480))
+
+
 class Detector:
     def __init__(self, boxes, save):
         self.areas = limits(boxes)
@@ -76,9 +91,7 @@ class Detector:
     def write(self, op):
         frame, boxes, ts = self.last
         image = frame.copy()
-        pen = ImageDraw.Draw(image)
-        for x, y, r, b in boxes:
-            pen.rectangle((x*3, y*3, r*3-1, b*3-1), outline='#ffde00', width=3)
+        draw_boxes(image, boxes)
         buf = io.BytesIO()
         image.save(buf, 'JPEG', quality=76)
         self.save(dict(op=op, id=self.uid, time=ts, boxes=boxes,
@@ -291,9 +304,7 @@ class MainFrames:
         w,h = image.size
         if w<=960:
             return
-        pen = ImageDraw.Draw(image)
-        for x,y,r,b in event['boxes']:
-            pen.rectangle((x*w//320,y*h//120,r*w//320-1,b*h//120-1),outline='#ffde00',width=max(3,w//480))
+        draw_boxes(image, event['boxes'])
         for quality in (90,80,68):
             buf = io.BytesIO()
             image.save(buf,'JPEG',quality=quality)
@@ -416,7 +427,7 @@ class Monitor:
                         deadline = time.monotonic()+5
                         with self.lock:
                             if settings is self.settings:
-                                self.boxes = boxes
+                                self.boxes = list(map(display_box, boxes))
                                 self.samples += 1
                                 self.state = 'watching'
             finally:
