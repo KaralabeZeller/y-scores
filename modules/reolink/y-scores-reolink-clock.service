@@ -1,0 +1,26 @@
+[Unit]
+Description=Align Pi and Reolink clocks at boot and after network time updates
+After=y-scores-reolink.service systemd-timesyncd.service
+Wants=y-scores-reolink.service
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=10
+User=yscores
+Group=yscores
+RuntimeDirectory=y-scores-reolink-clock
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+ExecStart=/usr/bin/python3 -I -B /opt/y-scores/reolink/clock_boot.py
+CapabilityBoundingSet=CAP_SYS_TIME
+AmbientCapabilities=CAP_SYS_TIME
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

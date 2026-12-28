@@ -1062,28 +1062,6 @@ async function startCamera(edit=false){
     const root=$('cameraControls');
     root.replaceChildren(bar);
     let clockRequest=0;
-    function addClockSync(panel,disabled){
-      const sync=document.createElement('button'),result=document.createElement('output');
-      const row=document.createElement('div');
-      row.className='actions';
-      sync.type='button';sync.className='secondary';sync.disabled=disabled;
-      sync.textContent=t('Sync time from Pi','Sincronizar hora con la Pi');
-      result.hidden=true;
-      sync.onclick=async()=>{
-        result.hidden=false;
-        sync.disabled=true;
-        result.textContent=t('Synchronizing…','Sincronizando…');
-        try{
-          const {difference}=await api('/api/reolink',{action:'syncClock'});
-          if(!Number.isFinite(difference))throw Error();
-          result.textContent=(Math.abs(difference)<=1?t('Synchronized. ','Sincronizado. '):'')+
-            t('Camera minus Pi','Cámara menos Pi')+' '+difference+' s';
-        }catch{
-          result.textContent=t('Could not verify camera time. Check Motion.','No se pudo verificar la hora. Revisa Movimiento.');
-        }finally{sync.disabled=false}
-      };
-      row.append(sync,result);panel.append(row);
-    }
     async function clocks(){
       const request=++clockRequest;
       const area=$('motionClocks');
@@ -1094,11 +1072,28 @@ async function startCamera(edit=false){
         wrap.append(dt,dd);return wrap;
       });
       area.replaceChildren(...fields);
-      const data=await api('/api/reolink',{action:'clock'}).catch(()=>({}));
+      const data=await api('/api/reolink',{action:'clock',history:true}).catch(()=>({}));
       if(signal.aborted||request!==clockRequest)return;
       const d=data.difference;
       const values=[data.pi,data.camera,Number.isFinite(d)?(d>0?'+':'')+d+' s':null];
       fields.forEach((wrap,i)=>wrap.lastChild.textContent=values[i]||'—');
+      const history=document.createElement('div'),heading=document.createElement('dt');
+      history.style.gridColumn='1/-1';
+      heading.style.cssText=fields[0].firstChild.style.cssText;
+      heading.textContent=t('Clock syncs since startup','Sincronizaciones desde el arranque');
+      history.append(heading);
+      const entries=Array.isArray(data.history)?data.history:null;
+      for(const [source,stamp] of entries?.length?entries:[[null,null]]){
+        const row=document.createElement('dd');
+        row.style.cssText='display:flex;flex-wrap:wrap;gap:4px 16px;margin:5px 0 0;font-size:14px';
+        if(source){
+          const direction=document.createElement('strong');
+          direction.textContent=source==='Pi'?'Pi → Reolink':'Reolink → Pi';
+          row.append(direction,stamp);
+        }else row.textContent=entries?t('No clock changes','Sin cambios de hora'):t('Unavailable','No disponible');
+        history.append(row);
+      }
+      area.append(history);
     }
     function select(key){
       if(key==='Motion'&&($('cameraMotion').hidden||!$('motionClocks').childElementCount))clocks();
@@ -1121,7 +1116,6 @@ async function startCamera(edit=false){
         label.textContent=name;input.disabled=true;label.append(input);form.append(label);
       }
       panel.append(form);
-      if(id==='Display')addClockSync(panel,true);
     }
     const localControls=[$('motionToggle').closest('label'),$('motionSound').closest('label'),...$('motionDraw').parentElement.querySelectorAll('button')];
     function lockSettings(locked){
@@ -1145,7 +1139,6 @@ async function startCamera(edit=false){
       if(id==='Stitch')addGuides(panel);
       if(id==='Storage'&&available.length)addRecording(panel);
       for(const key of available)panel.append(section(key,data[key]));
-      if(id==='Display')addClockSync(panel,false);
       if(id==='Stitch')addPresets(panel,panel.querySelector('form'));
       if(id==='Storage'&&!available.length)panel.textContent=t('No accessible SD card.','No hay tarjeta SD accesible.');
     }

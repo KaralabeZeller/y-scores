@@ -516,7 +516,24 @@ Tap an event to expand or collapse its images. Tap an image to open it in a
 new tab. Older events keep their original resolution. Clearing the gallery
 also discards the end of any event already in progress. Monitoring stays
 enabled and video recordings are unaffected.
+The optional `y-scores-reolink-clock.service` compares clocks on first contact
+and after each successful internet time update. Every ten seconds it checks
+the local synchronization marker and retries pending reads if the camera was
+unavailable. Within one second it leaves both clocks alone. For larger
+differences, a successful systemd-timesyncd sync this boot makes the Pi the
+reference. Otherwise the camera sets the Pi's system clock. Keep the camera
+in the same local time zone. A camera with the wrong date can affect all Pi
+timestamps while offline. Internet synchronization stays enabled. Existing
+events retain their saved timestamps. **Reolink → Motion** shows the source,
+destination and applied local time for each verified automatic correction
+of two seconds or more. The history survives service restarts in the current
+boot and clears on reboot. Checks without a correction add no entry.
+Check the service result with
+`journalctl -b -u y-scores-reolink-clock`.
+
 To upgrade, update the main installation and rerun the Reolink installer above.
+Before rolling back to a version without clock support, use the current
+Reolink installer's `--remove` option to remove the helper and its unit.
 The main virtual environment supplies NumPy and Pillow. For rollback, restore
 the previous main release and rerun its matching Reolink installer, preserving
 the service state directory. Older releases require an open browser for detection.

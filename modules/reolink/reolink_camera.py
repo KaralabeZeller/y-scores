@@ -403,6 +403,24 @@ def clock_snapshot(camera):
                 difference=int((other-local).total_seconds()))
 
 
+def clock_history():
+    events = []
+    try:
+        with Path('/run/y-scores-reolink-clock/events.jsonl').open() as history:
+            for line in history:
+                try:
+                    source, stamp = json.loads(line)
+                    if source in ('Pi', 'Reolink') and isinstance(stamp, str):
+                        events.append([source,stamp])
+                except (TypeError, ValueError):
+                    continue
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    return events
+
+
 def sync_clock(camera):
     from datetime import datetime
     settings = camera.call('GetTime', {})['value']
@@ -412,7 +430,9 @@ def sync_clock(camera):
     fields.update(year=now.year, mon=now.month, day=now.day,
                   hour=now.hour, min=now.minute, sec=now.second)
     camera.call('SetTime', {'Time': fields, 'Dst': settings['Dst']})
-    return clock_snapshot(camera)
+    result = clock_snapshot(camera)
+    result['applied'] = now.strftime('%Y-%m-%d %H:%M:%S')
+    return result
 
 
 def execute(payload):
@@ -451,7 +471,10 @@ def execute(payload):
             if action == 'snap':
                 return _camera.call('Snap')
             if action == 'clock':
-                return clock_snapshot(_camera)
+                result = clock_snapshot(_camera)
+                if payload.get('history'):
+                    result['history'] = clock_history()
+                return result
             if action == 'syncClock':
                 return sync_clock(_camera)
             if action == 'read':

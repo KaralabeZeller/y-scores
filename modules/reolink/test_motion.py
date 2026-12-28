@@ -20,7 +20,8 @@ class MotionTest(unittest.TestCase):
         device.call.return_value = dict(value=settings)
         with patch('datetime.datetime') as dt, patch.object(camera,'clock_snapshot') as read:
             dt.now.return_value = datetime(2026,12,27,1,23,45)
-            self.assertIs(camera.sync_clock(device),read.return_value)
+            read.return_value = dict(difference=0)
+            self.assertEqual(camera.sync_clock(device)['applied'],'2026-12-27 01:23:45')
             read.assert_called_once_with(device)
         device.call.assert_called_with('SetTime',dict(Dst=settings['Dst'],Time=dict(
             timeZone=21600,hourFmt=0,timeFmt='YYYY/MM/DD',year=2026,mon=12,day=27,hour=1,min=23,sec=45)))

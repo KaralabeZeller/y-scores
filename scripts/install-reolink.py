@@ -19,8 +19,12 @@ def install():
     dest = Path('/opt/y-scores/reolink')
     unit = Path('/etc/systemd/system/y-scores-reolink.service')
     config = Path('/etc/y-scores-reolink.json')
-    files = ('reolink_camera.py', 'camera.js', 'motion.py')
+    clock = unit.with_name('y-scores-reolink-clock.service')
+    files = ('reolink_camera.py', 'camera.js', 'motion.py', 'clock_boot.py')
     if args.remove:
+        if clock.exists():
+            run('systemctl', 'disable', '--now', clock.name)
+            clock.unlink()
         if unit.exists():
             run('systemctl', 'disable', '--now', unit.name)
         unit.unlink(missing_ok=True)
@@ -40,10 +44,13 @@ def install():
     for name in files:
         run('install', '-m', '644', source / name, dest / name)
     run('install', '-m', '644', source / unit.name, unit)
+    run('install', '-m', '644', source / clock.name, clock)
     run('systemctl', 'daemon-reload')
     run('systemctl', 'enable', unit.name)
     run('systemctl', 'restart', unit.name)
     run('systemctl', 'is-active', '--quiet', unit.name)
+    run('systemctl', 'enable', clock.name)
+    run('systemctl', 'restart', clock.name)
     print('Reolink service installed. Reload the admin page.')
 
 
